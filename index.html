@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lumo — 开源 Android 私人影院播放器下载站</title>
+  <meta name="description" content="Lumo 开源双内核 (Media3 + libmpv) Android 手机与平板播放器官方下载站，支持 SHA-256 校验、Obtainium 自动更新与中国大陆镜像加速。" />
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #14131a;
+      --card: #1d1b27;
+      --border: #2e2a3d;
+      --text: #f3f1f8;
+      --muted: #9b95ad;
+      --accent: #b89bf8;
+      --accent-strong: #7348c8;
+      --on-accent: #ffffff;
+      --pill: #262235;
+      --ok: #34d399;
+      --warn: #fbbf24;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f7f6fb;
+        --card: #ffffff;
+        --border: #e5e1f0;
+        --text: #181622;
+        --muted: #666078;
+        --accent: #6b46b8;
+        --accent-strong: #6b46b8;
+        --on-accent: #ffffff;
+        --pill: #efeaf9;
+        --ok: #059669;
+        --warn: #d97706;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .wrap { max-width: 920px; margin: 0 auto; padding: 36px 20px 64px; }
+    .hero {
+      display: flex; flex-wrap: wrap; gap: 20px; align-items: center; justify-content: space-between;
+      padding: 28px; border-radius: 20px; background: var(--card); border: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 16px; }
+    .logo {
+      width: 60px; height: 60px; border-radius: 16px;
+      background: linear-gradient(135deg, #8b63e0, #3f2580);
+      display: grid; place-items: center; flex-shrink: 0;
+      box-shadow: 0 8px 24px rgba(115, 72, 200, 0.35);
+    }
+    h1 { margin: 0; font-size: 26px; letter-spacing: -0.02em; }
+    .sub { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .badge {
+      font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+      background: var(--pill); color: var(--accent);
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-top: 20px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 17px; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 11px 16px; border-radius: 12px; font-weight: 600; font-size: 14px;
+      text-decoration: none; cursor: pointer; border: 1px solid transparent;
+    }
+    .btn-primary { background: var(--accent-strong); color: var(--on-accent); }
+    .btn-secondary { background: var(--pill); color: var(--accent); border-color: var(--border); }
+    .btn:hover { opacity: 0.92; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; background: var(--pill); padding: 2px 6px; border-radius: 6px;
+      word-break: break-all;
+    }
+    pre {
+      background: var(--pill); padding: 12px; border-radius: 10px; overflow-x: auto;
+      font-size: 12.5px; white-space: pre-wrap; margin: 10px 0 0;
+    }
+    .ok { color: var(--ok); font-weight: 600; }
+    .muted { color: var(--muted); font-size: 13px; }
+    footer { margin-top: 32px; text-align: center; color: var(--muted); font-size: 12.5px; }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="hero">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg width="34" height="34" viewBox="0 0 54 54" fill="none">
+            <polygon points="21,16 39,27 21,38" fill="#F7F6FB" stroke="#F7F6FB" stroke-width="3" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Lumo 私人影院播放器</h1>
+          <p class="sub">Android 手机 &amp; 平板 · Media3 + libmpv 双内核 · GNU GPL-3.0 开源纯净版</p>
+          <div class="badges">
+            <span class="badge" id="verBadge">加载最新版本中…</span>
+            <span class="badge">Android 9.0+</span>
+            <span class="badge">零广告 · 零内购 · 零追踪</span>
+            <span class="badge">支持 Obtainium</span>
+          </div>
+        </div>
+      </div>
+      <div class="btn-row">
+        <a class="btn btn-primary" id="cnDownloadBtn" href="#assets">国内镜像极速下载</a>
+        <a class="btn btn-secondary" id="ghDownloadBtn" href="https://github.com/Lange-886/Lumo/releases/latest">GitHub 官方下载</a>
+      </div>
+    </section>
+
+    <div class="grid">
+      <div class="card">
+        <h2>最新版本更新日志</h2>
+        <p class="muted" id="metaLine">正在读取最新稳定版清单 (update.json)…</p>
+        <pre id="changelogBox">加载中…</pre>
+      </div>
+      <div class="card">
+        <h2>自动更新与安全核验</h2>
+        <p class="muted">
+          Lumo 内置<strong>国内友好多线路自动更新</strong>，下载后自动校验 <code>SHA-256</code> 与正式签名证书，覆盖升级完整保留本地片库、U 盘授权与观看进度。
+        </p>
+        <p class="muted"><strong>正式签名证书 SHA-256：</strong><br><code id="certBox">0E:85:2F:5D:26:FB:3D:5C:03:A4:C5:2E:DD:25:7B:08:C7:F0:1C:B9:8B:9F:62:CB:EE:D7:F5:E7:BA:C0:09:41</code></p>
+        <div class="btn-row">
+          <a class="btn btn-secondary" href="./obtainium.json" download>下载 Obtainium 配置文件</a>
+          <a class="btn btn-secondary" href="./update.json">查看 update.json</a>
+        </div>
+      </div>
+    </div>
+
+    <section class="card" id="assets" style="margin-top: 20px;">
+      <h2>架构安装包下载（推荐 arm64-v8a）</h2>
+      <p class="muted">支持按设备 CPU 架构分包下载，体积较通用包缩减超过 60%。如遇 GitHub 直连缓慢，请点击「国内加速」。</p>
+      <table>
+        <thead>
+          <tr><th>架构</th><th>文件名</th><th>大小</th><th>下载方式</th><th>SHA-256（前 16 位）</th></tr>
+        </thead>
+        <tbody id="assetRows">
+          <tr><td colspan="5" class="muted">正在加载安装包列表…</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card" style="margin-top: 20px;">
+      <h2>历史稳定版本归档</h2>
+      <p class="muted">所有历史正式版均可在 GitHub Releases 下载。如遇新版兼容问题，可按维护文档执行回退或等待热修版本。</p>
+      <table>
+        <thead>
+          <tr><th>版本</th><th>Build</th><th>发布时间</th><th>发布页</th></tr>
+        </thead>
+        <tbody id="historyRows">
+          <tr><td colspan="4" class="muted">正在加载历史版本…</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <footer>
+      Lumo is licensed under <a href="https://github.com/Lange-886/Lumo/blob/main/LICENSE">GNU GPL-3.0-or-later</a> ·
+      Zero backend servers · Hosted freely on GitHub Releases &amp; GitHub Pages.
+    </footer>
+  </div>
+
+  <script>
+    const fmtSize = (b) => b ? `${(b / 1048576).toFixed(1)} MB` : '-';
+    const fmtCert = (hex) => hex && hex.length === 64 ? hex.toUpperCase().match(/.{1,2}/g).join(':') : hex;
+
+    async function loadData() {
+      try {
+        const res = await fetch('./update.json', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        document.getElementById('verBadge').textContent = `${data.tagName} (Build ${data.versionCode})`;
+        document.getElementById('metaLine').textContent = `发布时间：${data.publishedAt || '-'} · 最低系统：Android ${data.minSdk >= 28 ? '9.0' : data.minSdk}`;
+        document.getElementById('changelogBox').textContent = data.changelog || '暂无更新说明';
+        if (data.signingCertSha256) {
+          document.getElementById('certBox').textContent = fmtCert(data.signingCertSha256);
+        }
+        const mirror = (data.mirrorPrefixes && data.mirrorPrefixes[0]) || 'https://gh-proxy.org/';
+        const arm64 = (data.assets || []).find(a => a.abi === 'arm64-v8a') || (data.assets || [])[0];
+        if (arm64) {
+          document.getElementById('cnDownloadBtn').href = mirror + arm64.downloadUrl;
+          document.getElementById('ghDownloadBtn').href = arm64.downloadUrl;
+        }
+        const tbody = document.getElementById('assetRows');
+        tbody.innerHTML = (data.assets || []).map(a => `
+          <tr>
+            <td><strong>${a.abi}</strong></td>
+            <td><code>${a.fileName}</code></td>
+            <td>${fmtSize(a.sizeBytes)}</td>
+            <td>
+              <a href="${mirror}${a.downloadUrl}">国内加速</a> ·
+              <a href="${a.downloadUrl}">GitHub 直连</a>
+            </td>
+            <td><code>${(a.sha256 || '').slice(0, 16)}…</code></td>
+          </tr>
+        `).join('');
+      } catch (e) {
+        document.getElementById('verBadge').textContent = '等待首次正式发布';
+        document.getElementById('metaLine').textContent = '首次发布完成后，此处将自动展示最新版本与国内镜像下载链接。';
+        document.getElementById('changelogBox').textContent = '尚无已发布的正式版清单。';
+      }
+
+      try {
+        const hRes = await fetch('./releases.json', { cache: 'no-store' });
+        if (!hRes.ok) return;
+        const hist = await hRes.json();
+        const rows = (hist.releases || []).map(r => `
+          <tr>
+            <td><strong>${r.tagName}</strong></td>
+            <td>${r.versionCode}</td>
+            <td>${r.publishedAt || '-'}</td>
+            <td><a href="${r.releaseUrl}" target="_blank" rel="noopener">查看 Release 与校验值</a></td>
+          </tr>
+        `).join('');
+        document.getElementById('historyRows').innerHTML = rows || '<tr><td colspan="4" class="muted">暂无历史版本记录</td></tr>';
+      } catch (_) {}
+    }
+    loadData();
+  </script>
+</body>
+</html>

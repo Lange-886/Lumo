@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-02T13:48:27Z",
+  "latestTag": "v2.5.3",
+  "recalledVersionCodes": [],
+  "releases": [
+    {
+      "schemaVersion": 1,
+      "channel": "stable",
+      "versionCode": 10,
+      "versionName": "2.5.3",
+      "tagName": "v2.5.3",
+      "publishedAt": "2026-12-02T13:48:27Z",
+      "minSdk": 28,
+      "releaseUrl": "https://github.com/Lange-886/Lumo/releases/tag/v2.5.3",
+      "changelog": "### 新增\n- **正式绑定官方 GitHub 发布与分发通道**：绑定公开发布仓库 `Lange-886/Lumo`、GitHub Pages 静态下载站与 Obtainium 配置，App 内自动更新开箱即用（支持 jsDelivr CDN / GitHub Pages / GitHub API 多级检查与国内加速镜像回退）。\n\n### 优化与修复\n- **零成本 GitHub Free 审批门禁增强**：发布与紧急回滚工作流支持 `STAGE_ONLY` 预演与显式 `APPROVE_PUBLIC_RELEASE` / `ROLLBACK` 确认门禁，零等待机时消耗，彻底防止误推送直发公开仓。\n- 同步更新 `README.md` 与 `DISCLAIMER.md`，完整反映 v2.5.x 四分类影库、同片多版本归并、外接显示器纯净输出、本地 JSON 备份与个人授权网盘挂载能力。",
+      "signingCertSha256": "0e852f5d26fb3d5c03a4c52edd257b08c7f01cb98b9f62cbeed7f5e7bac00941",
+      "recalledVersionCodes": [],
+      "mirrorPrefixes": [
+        "https://gh-proxy.org/",
+        "https://ghfast.top/",
+        "https://hk.gh-proxy.org/"
+      ],
+      "assets": [
+        {
+          "abi": "arm64-v8a",
+          "fileName": "Lumo-v2.5.3-arm64-v8a.apk",
+          "sizeBytes": 22086929,
+          "sha256": "24c112957161211898663bd7cc618deddc5a9d09bd9fb0356c69a67f2f3680b9",
+          "downloadUrl": "https://github.com/Lange-886/Lumo/releases/download/v2.5.3/Lumo-v2.5.3-arm64-v8a.apk"
+        },
+        {
+          "abi": "armeabi-v7a",
+          "fileName": "Lumo-v2.5.3-armeabi-v7a.apk",
+          "sizeBytes": 21478888,
+          "sha256": "bb209c63e89005b8f14854f045e91ec8844cc1c44db8cfd854f2b1f03f6cec05",
+          "downloadUrl": "https://github.com/Lange-886/Lumo/releases/download/v2.5.3/Lumo-v2.5.3-armeabi-v7a.apk"
+        },
+        {
+          "abi": "x86_64",
+          "fileName": "Lumo-v2.5.3-x86_64.apk",
+          "sizeBytes": 23190115,
+          "sha256": "6ef313a07ec7fd0750694a325ea00afede07229adc55ec26d1cfc56a969ce629",
+          "downloadUrl": "https://github.com/Lange-886/Lumo/releases/download/v2.5.3/Lumo-v2.5.3-x86_64.apk"
+        },
+        {
+          "abi": "universal",
+          "fileName": "Lumo-v2.5.3-universal.apk",
+          "sizeBytes": 63861554,
+          "sha256": "c3978dc1bd548d7fa52769e7eb91fa50b6560be3b2705579472dd3db92811c30",
+          "downloadUrl": "https://github.com/Lange-886/Lumo/releases/download/v2.5.3/Lumo-v2.5.3-universal.apk"
+        }
+      ]
+    }
+  ]
+}
