@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lumo in-app brand mark (same artwork as launcher foreground, cropped to the disc) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="54dp"
+    android:height="54dp"
+    android:viewportWidth="54"
+    android:viewportHeight="54">
+    <group
+        android:translateX="0"
+        android:translateY="0">
+        <path android:pathData="M0,27 A27,27 0 1,1 54,27 A27,27 0 1,1 0,27 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="5"
+                    android:startY="3"
+                    android:endX="49"
+                    android:endY="53">
+                    <item android:offset="0" android:color="#FF8B63E0" />
+                    <item android:offset="1" android:color="#FF3F2580" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path
+            android:fillType="evenOdd"
+            android:pathData="M0,27 A27,27 0 1,1 54,27 A27,27 0 1,1 0,27 Z M8.5,30.5 A21.5,21.5 0 1,0 51.5,30.5 A21.5,21.5 0 1,0 8.5,30.5 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="3"
+                    android:startY="3"
+                    android:endX="39"
+                    android:endY="39">
+                    <item android:offset="0" android:color="#FFFFE7A8" />
+                    <item android:offset="0.5" android:color="#FFFFC9E6" />
+                    <item android:offset="1" android:color="#00C8B4FA" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path
+            android:fillColor="#FFF7F6FB"
+            android:strokeColor="#FFF7F6FB"
+            android:strokeWidth="4"
+            android:strokeLineJoin="round"
+            android:pathData="M22,18 L37,27.5 L22,37 Z" />
+    </group>
+</vector>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Downloaded update APKs stored exclusively inside private app cache -->
+    <cache-path
+        name="update_apks"
+        path="updates/" />
+</paths>

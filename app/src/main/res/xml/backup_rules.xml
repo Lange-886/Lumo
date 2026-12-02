@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Preserve user settings and local media library across reinstalls/backups -->
+    <include domain="sharedpref" path="cinevault_settings.xml" />
+    <include domain="database" path="cinevault_library.db" />
+    <!-- Never back up temporary downloaded APKs or video frame caches -->
+    <exclude domain="cache" path="." />
+</full-backup-content>

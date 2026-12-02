@@ -1,0 +1,41 @@
+# Gradle & Android Studio
+.gradle/
+.kotlin/
+build/
+app/build/
+*/build/
+.idea/
+*.iml
+.cxx/
+captures/
+.externalNativeBuild/
+
+# Local SDK, Personal API Keys & Runtime Config (NEVER commit)
+local.properties
+secrets.properties
+secrets.env
+google-services.json
+
+# Signing Keystores & Encrypted Backups (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*.pk8
+*.pem
+*.base64
+*.enc
+keystore.properties
+
+# Local Build Deliverables & Temporary Directories
+Lumo-Android-v*.apk
+dist/
+release-output/
+browse/
+
+# OS / Editor / Python cache
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+__pycache__/
+*.pyc

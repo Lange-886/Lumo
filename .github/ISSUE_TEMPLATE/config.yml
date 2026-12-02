@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安装、更新与国内加速下载指南
+    url: https://github.com/Lange-886/Lumo/blob/main/docs/INSTALL.md
+    about: 查看架构选择、Obtainium 配置、SHA-256 校验与版本回退说明
+  - name: 历史版本与正式版发布页 (Releases)
+    url: https://github.com/Lange-886/Lumo/releases
+    about: 获取最新正式版与全部历史归档 APK
+  - name: 安全漏洞私密反馈
+    url: https://github.com/Lange-886/Lumo/blob/main/SECURITY.md
+    about: 发现签名、校验或凭据安全问题请通过安全通道联系

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lumo themed (Material You) icon: disc with play mark knocked out -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="27"
+        android:translateY="27">
+        <path
+            android:fillColor="#FF000000"
+            android:fillType="evenOdd"
+            android:pathData="M0,27 A27,27 0 1,1 54,27 A27,27 0 1,1 0,27 Z M21.2,15.6 Q20,14.9 20,16.3 L20,38.7 Q20,40.1 21.2,39.4 L38.4,28.6 Q39.8,27.5 38.4,26.4 Z" />
+    </group>
+</vector>
