@@ -1,9 +1,57 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-02T13:48:27Z",
-  "latestTag": "v2.5.3",
+  "updatedAt": "2026-12-10T23:44:48Z",
+  "latestTag": "v2.5.16",
   "recalledVersionCodes": [],
   "releases": [
+    {
+      "schemaVersion": 1,
+      "channel": "stable",
+      "versionCode": 23,
+      "versionName": "2.5.16",
+      "tagName": "v2.5.16",
+      "publishedAt": "2026-12-10T23:44:48Z",
+      "minSdk": 28,
+      "releaseUrl": "https://github.com/Lange-886/Lumo/releases/tag/v2.5.16",
+      "changelog": "### 亮点总览（自 v2.5.3 累计 13 个版本重磅升级）\n\n- **沉浸式全幅流光轮播首页 & 弹簧拖拽货架（v2.5.7 / v2.5.8 / v2.5.11）**：穿透状态栏的全幅海报轮播 + 动态主色调氛围背景 + 物理弹簧拖拽排序自定义分类货架，平板左侧导航精简为「播放 / 来源 / 设置」。\n- **匹配错误兜底全面升级（v2.5.16）**：支持不修改原始网盘/本地文件直接修改片库显示名称、年份与分类（锁定 `user_override` 防止覆盖），并支持手动选择具体 TMDB 季与 16:9 分集剧照精准匹配。\n- **10 倍级并发扫描与刮削加速（v2.5.15）**：OkHttp 连接池扩容、按层并发 BFS 目录扫描、多源并发、10 路并发海报匹配与 TMDB 熔断降级。\n- **夸克网盘 35~70 倍分片预读加速 & 百度网盘直连（v2.5.4 / v2.5.5 / v2.5.13 / v2.5.14）**：新增百度网盘直连与网盘多目录免重登挂载；夸克网盘 PC 桌面 UA 突破大文件 400 限制 + 2 MB 分片 3 路预读本地代理彻底解决 95 KB/s 限速；网络源播放新增独立白色缓存进度条。\n- **永久海报库 & 增量扫描重构（v2.5.12）**：海报与元数据永久存储于 `poster_vault`，删除视频或拔出 U 盘后仍保留并支持秒级复用与可视化管理。\n- **个人 TMDB 反代与 16:9 单集剧照（v2.5.9 / v2.5.10）**：支持个人 TMDB Key / 国内自定义反代中转、一键测速与自动拉取 16:9 单集剧照，无剧照自动切换紧凑数字选集卡。\n- **画面 `50%–150%` 无极缩放 & 外接显示双模式独立配置（v2.5.6）**：为「普通 / 镜像」与「USB-C DP / HDMI 外接输出」分别保存画面比例、画面缩放、8–72 sp 字幕字号与 0%–100% 全屏垂直位置。\n\n> 完整逐版本细节见 [CHANGELOG.md](https://github.com/Lange-886/Lumo/blob/main/CHANGELOG.md)。本次升级数据库 Schema 零破坏，老版本直接覆盖安装 100% 保留片库、U 盘授权与观看进度。",
+      "signingCertSha256": "0e852f5d26fb3d5c03a4c52edd257b08c7f01cb98b9f62cbeed7f5e7bac00941",
+      "recalledVersionCodes": [],
+      "mirrorPrefixes": [
+        "https://gh-proxy.org/",
+        "https://ghfast.top/",
+        "https://hk.gh-proxy.org/"
+      ],
+      "assets": [
+        {
+          "abi": "arm64-v8a",
+          "fileName": "Lumo-v2.5.16-arm64-v8a.apk",
+          "sizeBytes": 22508169,
+          "sha256": "b2a34de35aa4754e78865d89783211c01b48026c961502f3bc8ce3095d72b71a",
+          "downloadUrl": "https://github.com/Lange-886/Lumo/releases/download/v2.5.16/Lumo-v2.5.16-arm64-v8a.apk"
+        },
+        {
+          "abi": "armeabi-v7a",
+          "fileName": "Lumo-v2.5.16-armeabi-v7a.apk",
+          "sizeBytes": 21900126,
+          "sha256": "cbb03b3725903cb03c3ce5147f22d39d17a8ccdf953f5b10fe9b9995b988be68",
+          "downloadUrl": "https://github.com/Lange-886/Lumo/releases/download/v2.5.16/Lumo-v2.5.16-armeabi-v7a.apk"
+        },
+        {
+          "abi": "x86_64",
+          "fileName": "Lumo-v2.5.16-x86_64.apk",
+          "sizeBytes": 23611358,
+          "sha256": "23e09afa5d72bfe9f3c474f7b6a54519e0ac22d355f0dfc32c19f59d77ecafab",
+          "downloadUrl": "https://github.com/Lange-886/Lumo/releases/download/v2.5.16/Lumo-v2.5.16-x86_64.apk"
+        },
+        {
+          "abi": "universal",
+          "fileName": "Lumo-v2.5.16-universal.apk",
+          "sizeBytes": 64282788,
+          "sha256": "89fcfe5bd7fec4fffeb0e680008c672b2df8ebd872c30d3617b69106ca1e79e5",
+          "downloadUrl": "https://github.com/Lange-886/Lumo/releases/download/v2.5.16/Lumo-v2.5.16-universal.apk"
+        }
+      ]
+    },
     {
       "schemaVersion": 1,
       "channel": "stable",
