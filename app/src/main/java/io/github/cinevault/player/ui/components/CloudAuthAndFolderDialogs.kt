@@ -32,10 +32,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -47,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +60,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -87,8 +94,193 @@ data class CloudFolderEntry(
     val path: String
 )
 
+data class CloudFolderListing(
+    val folders: List<CloudFolderEntry>,
+    val videoCount: Int = 0,
+    val otherFileCount: Int = 0
+)
+
 private const val MOBILE_CHROME_UA =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+private const val UNLOCK_VIEWPORT_JS = """
+(function(){
+  try {
+    var content = 'width=device-width, initial-scale=1.0, minimum-scale=0.2, maximum-scale=5.0, user-scalable=yes';
+    var unlock = function() {
+      var metas = document.querySelectorAll('meta[name="viewport"]');
+      if (metas.length === 0) {
+        var m = document.createElement('meta');
+        m.name = 'viewport';
+        m.content = content;
+        (document.head || document.documentElement).appendChild(m);
+      } else {
+        for (var i = 0; i < metas.length; i++) {
+          if (metas[i].getAttribute('content') !== content) {
+            metas[i].setAttribute('content', content);
+          }
+        }
+      }
+      if (document.documentElement) {
+        document.documentElement.style.touchAction = 'pan-x pan-y pinch-zoom';
+        document.documentElement.style.overflowX = 'auto';
+        document.documentElement.style.overflowY = 'auto';
+      }
+      if (document.body) {
+        document.body.style.touchAction = 'pan-x pan-y pinch-zoom';
+        document.body.style.overflowX = 'auto';
+        document.body.style.overflowY = 'auto';
+      }
+    };
+    unlock();
+    if (!window.__lumoViewportHooked) {
+      window.__lumoViewportHooked = true;
+      var head = document.head || document.documentElement;
+      if (head && window.MutationObserver) {
+        new MutationObserver(function(){ unlock(); }).observe(head, { childList: true, subtree: true, attributes: true });
+      }
+      var onInteract = function(){ window.__lumoUserInteracted = true; };
+      window.addEventListener('touchstart', onInteract, { passive: true, once: true });
+      window.addEventListener('pointerdown', onInteract, { passive: true, once: true });
+    }
+  } catch (e) {}
+  return 'ok';
+})()
+"""
+
+internal fun buildFocusQrCardJs(sourceType: SourceType, autoOnly: Boolean): String {
+    val providerKey = sourceType.name
+    return """
+    (function(){
+      try {
+        if (${if (autoOnly) "true" else "false"} && window.__lumoUserInteracted) return 'skip';
+        if (document.documentElement) document.documentElement.style.zoom = '1';
+        var vw = window.innerWidth || document.documentElement.clientWidth || 360;
+        var selectors = [
+          'iframe[src*="uop.quark.cn"]',
+          'iframe[src*="passport"]',
+          'iframe[src*="login"]',
+          'iframe[src*="auth"]',
+          '[class*="tang-pass-qrcode"]',
+          '[class*="pass-login"]',
+          '[class*="login-box"]',
+          '[class*="loginBox"]',
+          '[class*="login-card"]',
+          '[class*="loginCard"]',
+          '[class*="login-main"]',
+          '[class*="qrcode-wrap"]',
+          '[class*="qrcode-box"]',
+          '[class*="qr-box"]',
+          '[class*="scan-box"]',
+          '[class*="qrcode"]',
+          'canvas'
+        ];
+        var best = null;
+        var bestScore = -1;
+        for (var s = 0; s < selectors.length; s++) {
+          var nodes = document.querySelectorAll(selectors[s]);
+          for (var i = 0; i < nodes.length; i++) {
+            var el = nodes[i];
+            var r = el.getBoundingClientRect();
+            if (r.width < 110 || r.height < 110 || r.width > 640 || r.height > 760) continue;
+            if (r.bottom < -50) continue;
+            var score = 100 - s * 4;
+            if (r.width >= 240 && r.width <= 460 && r.height >= 260 && r.height <= 620) score += 35;
+            if (r.top >= 0 && r.top < 500) score += 20;
+            if (score > bestScore) { bestScore = score; best = el; }
+          }
+        }
+        if (!best) {
+          var all = document.querySelectorAll('div, section, form');
+          for (var j = 0; j < all.length; j++) {
+            var cand = all[j];
+            var cr = cand.getBoundingClientRect();
+            if (cr.width < 220 || cr.width > 480 || cr.height < 220 || cr.height > 620) continue;
+            var txt = (cand.innerText || '');
+            if (txt.indexOf('扫码登录') >= 0 || txt.indexOf('二维码') >= 0 || txt.indexOf('百度账号') >= 0) {
+              best = cand;
+              break;
+            }
+          }
+        }
+        if (best) {
+          var rect = best.getBoundingClientRect();
+          var targetZoom = Math.min(2.0, Math.max(0.95, (vw * 0.90) / Math.max(220, rect.width)));
+          var pct = Math.round(targetZoom * 100);
+          document.documentElement.style.zoom = (pct / 100).toFixed(2);
+          setTimeout(function(){
+            try {
+              var r2 = best.getBoundingClientRect();
+              var absLeft = r2.left + window.scrollX;
+              var absTop = r2.top + window.scrollY;
+              var dstX = Math.max(0, absLeft - (window.innerWidth - r2.width) / 2);
+              var dstY = Math.max(0, absTop - 18);
+              window.scrollTo(dstX, dstY);
+            } catch (e) {}
+          }, 50);
+          return String(pct);
+        }
+        if ('$providerKey' === 'QUARK') {
+          var sw = document.documentElement.scrollWidth || 1200;
+          if (sw > vw + 120) {
+            document.documentElement.style.zoom = '1.00';
+            setTimeout(function(){
+              var sw2 = document.documentElement.scrollWidth || 1200;
+              window.scrollTo(Math.max(0, sw2 - window.innerWidth - 12), 48);
+            }, 50);
+            return '100';
+          }
+        }
+        return '100';
+      } catch (e) {
+        return '100';
+      }
+    })()
+    """.trimIndent()
+}
+
+internal fun buildSetZoomJs(zoomPercent: Int): String {
+    val clamped = zoomPercent.coerceIn(30, 260)
+    val factor = clamped / 100.0
+    return """
+    (function(){
+      try {
+        window.__lumoUserInteracted = true;
+        var prevZoom = parseFloat(document.documentElement.style.zoom || '1') || 1;
+        var centerRatioX = (window.scrollX + window.innerWidth / 2) / Math.max(1, document.documentElement.scrollWidth);
+        var centerRatioY = (window.scrollY + window.innerHeight / 2) / Math.max(1, document.documentElement.scrollHeight);
+        document.documentElement.style.zoom = '$factor';
+        setTimeout(function(){
+          try {
+            var newSw = document.documentElement.scrollWidth;
+            var newSh = document.documentElement.scrollHeight;
+            var dstX = Math.max(0, centerRatioX * newSw - window.innerWidth / 2);
+            var dstY = Math.max(0, centerRatioY * newSh - window.innerHeight / 2);
+            if (prevZoom !== $factor) window.scrollTo(dstX, dstY);
+          } catch (e) {}
+        }, 40);
+      } catch (e) {}
+      return '$clamped';
+    })()
+    """.trimIndent()
+}
+
+internal fun buildOverviewZoomJs(): String = """
+(function(){
+  try {
+    window.__lumoUserInteracted = true;
+    document.documentElement.style.zoom = '1';
+    var vw = window.innerWidth || 360;
+    var sw = Math.max(vw, document.documentElement.scrollWidth || vw);
+    var fitPct = Math.max(30, Math.min(100, Math.floor((vw / sw) * 100)));
+    document.documentElement.style.zoom = (fitPct / 100).toFixed(2);
+    window.scrollTo(0, 0);
+    return String(fitPct);
+  } catch (e) {
+    return '100';
+  }
+})()
+""".trimIndent()
 
 internal fun mergeRawCookieStrings(vararg rawCookies: String?): String {
     val merged = LinkedHashMap<String, String>()
@@ -128,7 +320,25 @@ internal fun parseCookieMap(cookieHeader: String): Map<String, String> {
 
 internal fun hasQuarkAuthCookie(cookieHeader: String): Boolean {
     val map = parseCookieMap(cookieHeader)
-    return !map["__puus"].isNullOrBlank() || !map["pus"].isNullOrBlank()
+    return !map["__puus"].isNullOrBlank() ||
+        !map["__pus"].isNullOrBlank() ||
+        !map["pus"].isNullOrBlank() ||
+        (!map["__kps"].isNullOrBlank() && !map["__uid"].isNullOrBlank())
+}
+
+internal fun hasQuarkFullSessionCookie(cookieHeader: String): Boolean {
+    val map = parseCookieMap(cookieHeader)
+    return !map["__puus"].isNullOrBlank()
+}
+
+internal fun hasBaiduAuthCookie(cookieHeader: String): Boolean {
+    val map = parseCookieMap(cookieHeader)
+    return !map["BDUSS"].isNullOrBlank() || !map["BDUSS_BFESS"].isNullOrBlank()
+}
+
+internal fun hasBaiduFullSessionCookie(cookieHeader: String): Boolean {
+    val map = parseCookieMap(cookieHeader)
+    return hasBaiduAuthCookie(cookieHeader) && !map["STOKEN"].isNullOrBlank()
 }
 
 internal fun has115AuthCookie(cookieHeader: String): Boolean {
@@ -147,13 +357,15 @@ fun CloudWebLoginDialog(
     val scope = rememberCoroutineScope()
 
     val dialogTitle = when (sourceType) {
-        SourceType.QUARK -> "夸克网盘内置登录"
-        SourceType.PAN115 -> "115网盘内置登录"
-        SourceType.ALIYUN -> "阿里云盘内置登录"
+        SourceType.QUARK -> "夸克网盘登录"
+        SourceType.BAIDU -> "百度网盘登录"
+        SourceType.PAN115 -> "115网盘登录"
+        SourceType.ALIYUN -> "阿里云盘登录"
         else -> "${sourceType.label}登录"
     }
     val entryUrl = when (sourceType) {
         SourceType.QUARK -> "https://pan.quark.cn/"
+        SourceType.BAIDU -> "https://pan.baidu.com/disk/main"
         SourceType.PAN115 -> "https://115.com/"
         SourceType.ALIYUN -> "https://www.alipan.com/drive/file/all"
         else -> "https://pan.quark.cn/"
@@ -161,12 +373,14 @@ fun CloudWebLoginDialog(
 
     var desktopMode by remember { mutableStateOf(true) }
     var pageLoading by remember { mutableStateOf(true) }
+    var zoomPercent by remember { mutableIntStateOf(100) }
     var statusHint by remember {
         mutableStateOf(
             when (sourceType) {
-                SourceType.QUARK -> "支持夸克 App 扫码或手机号短信登录，登录成功后将自动提取凭证"
+                SourceType.QUARK -> "已自动解锁缩放，可双指缩放或点上方「+ / 聚焦二维码」放大扫码"
+                SourceType.BAIDU -> "支持百度网盘 App 扫码、短信或账号密码登录，登录后自动识别"
                 SourceType.PAN115 -> "支持 115 App 扫码或账号登录，登录成功后将自动提取凭证"
-                SourceType.ALIYUN -> "支持阿里云盘 App 扫码或短信登录，登录后自动提取 Token（零手动复制）"
+                SourceType.ALIYUN -> "支持阿里云盘 App 扫码或短信登录，登录后自动提取 Token"
                 else -> "完成网页登录后将自动识别"
             }
         )
@@ -183,11 +397,31 @@ fun CloudWebLoginDialog(
         return when (sourceType) {
             SourceType.QUARK -> {
                 val merged = mergeRawCookieStrings(
+                    cookieManager.getCookie("https://quark.cn"),
                     cookieManager.getCookie("https://pan.quark.cn"),
                     cookieManager.getCookie("https://drive-pc.quark.cn"),
-                    cookieManager.getCookie("https://drive.quark.cn")
+                    cookieManager.getCookie("https://drive-h.quark.cn"),
+                    cookieManager.getCookie("https://drive-m.quark.cn"),
+                    cookieManager.getCookie("https://drive.quark.cn"),
+                    cookieManager.getCookie("https://uop.quark.cn")
                 )
                 if (hasQuarkAuthCookie(merged)) {
+                    CloudLoginResult(cookie = merged, userAgent = ua)
+                } else {
+                    null
+                }
+            }
+
+            SourceType.BAIDU -> {
+                val merged = mergeRawCookieStrings(
+                    cookieManager.getCookie("https://baidu.com"),
+                    cookieManager.getCookie("https://passport.baidu.com"),
+                    cookieManager.getCookie("https://pan.baidu.com"),
+                    cookieManager.getCookie("https://pan.baidu.com/disk/main"),
+                    cookieManager.getCookie("https://pcs.baidu.com"),
+                    cookieManager.getCookie("https://d.pcs.baidu.com")
+                )
+                if (hasBaiduAuthCookie(merged)) {
                     CloudLoginResult(cookie = merged, userAgent = ua)
                 } else {
                     null
@@ -232,6 +466,51 @@ fun CloudWebLoginDialog(
         }
     }
 
+    fun isFullSessionReady(result: CloudLoginResult): Boolean = when (sourceType) {
+        SourceType.QUARK -> hasQuarkFullSessionCookie(result.cookie)
+        SourceType.BAIDU -> hasBaiduFullSessionCookie(result.cookie)
+        else -> true
+    }
+
+    fun parseZoomPctResult(raw: String, fallback: Int): Int {
+        val cleaned = raw.trim().removeSurrounding("\"")
+        return cleaned.toIntOrNull()?.coerceIn(30, 260) ?: fallback
+    }
+
+    fun unlockAndFocusQr(wv: WebView?, autoOnly: Boolean) {
+        val target = wv ?: return
+        scope.launch {
+            runCatching { evalJsSuspend(target, UNLOCK_VIEWPORT_JS) }
+            if (desktopMode || !autoOnly) {
+                val res = runCatching {
+                    evalJsSuspend(target, buildFocusQrCardJs(sourceType, autoOnly = autoOnly))
+                }.getOrDefault("")
+                if (!res.contains("skip")) {
+                    zoomPercent = parseZoomPctResult(res, zoomPercent)
+                }
+            }
+        }
+    }
+
+    fun applyZoomPercent(targetPct: Int) {
+        val clamped = targetPct.coerceIn(30, 260)
+        zoomPercent = clamped
+        val target = webViewRef ?: return
+        scope.launch {
+            runCatching { evalJsSuspend(target, UNLOCK_VIEWPORT_JS) }
+            runCatching { evalJsSuspend(target, buildSetZoomJs(clamped)) }
+        }
+    }
+
+    fun applyOverviewFit() {
+        val target = webViewRef ?: return
+        scope.launch {
+            runCatching { evalJsSuspend(target, UNLOCK_VIEWPORT_JS) }
+            val res = runCatching { evalJsSuspend(target, buildOverviewZoomJs()) }.getOrDefault("")
+            zoomPercent = parseZoomPctResult(res, 50)
+        }
+    }
+
     fun finalizeLogin(result: CloudLoginResult) {
         if (completedOnce) return
         completedOnce = true
@@ -240,15 +519,23 @@ fun CloudWebLoginDialog(
     }
 
     LaunchedEffect(webViewRef, sourceType, desktopMode) {
+        var partialAuthTicks = 0
         while (!completedOnce) {
             delay(900L)
             val wv = webViewRef ?: continue
             val res = runCatching { inspectCurrentAuth(wv) }.getOrNull()
             if (res != null) {
                 detectedResult = res
-                delay(300L)
-                finalizeLogin(res)
-                break
+                if (isFullSessionReady(res) || partialAuthTicks >= 3) {
+                    delay(260L)
+                    // Re-read once more right before finalizing to include newest cookies
+                    val freshest = runCatching { inspectCurrentAuth(wv) }.getOrNull() ?: res
+                    finalizeLogin(freshest)
+                    break
+                } else {
+                    partialAuthTicks++
+                    statusHint = "已检测到登录状态，正在同步网盘会话（也可直接点击上方「立即完成」）…"
+                }
             }
         }
     }
@@ -274,8 +561,8 @@ fun CloudWebLoginDialog(
         Surface(
             modifier = Modifier
                 .fillMaxWidth(0.96f)
-                .widthIn(max = 720.dp)
-                .fillMaxHeight(0.92f),
+                .widthIn(max = 760.dp)
+                .fillMaxHeight(0.93f),
             shape = RoundedCornerShape(20.dp),
             color = ext.card,
             border = BorderStroke(1.dp, ext.cardBorder)
@@ -285,7 +572,7 @@ fun CloudWebLoginDialog(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     LumoCircleIconButton(onClick = onDismiss, size = 34.dp) {
@@ -296,11 +583,11 @@ fun CloudWebLoginDialog(
                             modifier = Modifier.size(18.dp)
                         )
                     }
-                    Spacer(Modifier.width(10.dp))
+                    Spacer(Modifier.width(8.dp))
                     Text(
                         text = dialogTitle,
                         color = ext.textPrimary,
-                        fontSize = 16.5.sp,
+                        fontSize = 15.5.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -313,17 +600,18 @@ fun CloudWebLoginDialog(
                             val nextDesktop = idx == 0
                             if (nextDesktop != desktopMode) {
                                 desktopMode = nextDesktop
+                                zoomPercent = 100
                                 webViewRef?.let { wv ->
                                     wv.settings.userAgentString =
                                         if (nextDesktop) QuarkCloudVfsProvider.DEFAULT_DESKTOP_UA else MOBILE_CHROME_UA
                                     wv.settings.useWideViewPort = true
-                                    wv.settings.loadWithOverviewMode = nextDesktop
+                                    wv.settings.loadWithOverviewMode = false
                                     wv.loadUrl(entryUrl)
                                 }
                             }
                         }
                     )
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(6.dp))
                     LumoCircleIconButton(
                         onClick = { webViewRef?.reload() },
                         size = 34.dp
@@ -334,6 +622,97 @@ fun CloudWebLoginDialog(
                             tint = ext.textPrimary,
                             modifier = Modifier.size(18.dp)
                         )
+                    }
+                }
+
+                // Zoom & QR Focus Toolbar (solves viewport zoom locks & mouse/scrcpy zooming)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(ext.sidebar)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CompactZoomChip(
+                        onClick = { applyZoomPercent(zoomPercent - 20) },
+                        description = "缩小页面"
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Remove,
+                            contentDescription = null,
+                            tint = ext.textPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                    Text(
+                        text = "${zoomPercent}%",
+                        color = ext.textSecondary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.widthIn(min = 38.dp)
+                    )
+                    CompactZoomChip(
+                        onClick = { applyZoomPercent(zoomPercent + 25) },
+                        description = "放大页面"
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = ext.textPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Surface(
+                        onClick = { unlockAndFocusQr(webViewRef, autoOnly = false) },
+                        shape = CircleShape,
+                        color = ext.tintedBg,
+                        border = BorderStroke(1.dp, ext.accent.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CenterFocusStrong,
+                                contentDescription = null,
+                                tint = ext.iconAccent,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "聚焦二维码",
+                                color = ext.iconAccent,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = { applyOverviewFit() },
+                        shape = CircleShape,
+                        color = ext.pillTrack,
+                        border = BorderStroke(1.dp, ext.cardBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FitScreen,
+                                contentDescription = null,
+                                tint = ext.textSecondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "全览",
+                                color = ext.textSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                 }
 
@@ -400,10 +779,12 @@ fun CloudWebLoginDialog(
                                     domStorageEnabled = true
                                     userAgentString = activeUa
                                     useWideViewPort = true
-                                    loadWithOverviewMode = desktopMode
+                                    loadWithOverviewMode = false
                                     setSupportZoom(true)
                                     builtInZoomControls = true
                                     displayZoomControls = false
+                                    javaScriptCanOpenWindowsAutomatically = true
+                                    setSupportMultipleWindows(false)
                                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                 }
 
@@ -413,7 +794,7 @@ fun CloudWebLoginDialog(
                                         request: WebResourceRequest?
                                     ): Boolean {
                                         val scheme = request?.url?.scheme?.lowercase().orEmpty()
-                                        // Prevent custom app jump schemes (quark://, alipan://, an115://) from showing ERR_UNKNOWN_URL_SCHEME
+                                        // Prevent custom app jump schemes (quark://, baiduyun://, alipan://, an115://)
                                         if (scheme != "http" && scheme != "https") {
                                             return true
                                         }
@@ -430,7 +811,20 @@ fun CloudWebLoginDialog(
                                             val found = runCatching { inspectCurrentAuth(view) }.getOrNull()
                                             if (found != null) {
                                                 detectedResult = found
-                                                finalizeLogin(found)
+                                                if (isFullSessionReady(found)) {
+                                                    finalizeLogin(found)
+                                                    return@launch
+                                                }
+                                            }
+                                            // Unlock viewport & auto-focus QR card on SPA login pages
+                                            unlockAndFocusQr(view, autoOnly = true)
+                                            delay(650L)
+                                            if (!completedOnce && detectedResult == null) {
+                                                unlockAndFocusQr(view, autoOnly = true)
+                                            }
+                                            delay(900L)
+                                            if (!completedOnce && detectedResult == null) {
+                                                unlockAndFocusQr(view, autoOnly = true)
                                             }
                                         }
                                     }
@@ -470,6 +864,7 @@ fun CloudWebLoginDialog(
                                     CookieManager.getInstance().flush()
                                     wv.evaluateJavascript("try{window.localStorage.clear();window.sessionStorage.clear();}catch(e){}", null)
                                     detectedResult = null
+                                    zoomPercent = 100
                                     statusHint = "已清除旧会话，请重新扫码或输入账号登录"
                                     wv.loadUrl(entryUrl)
                                 }
@@ -508,6 +903,28 @@ fun CloudWebLoginDialog(
     }
 }
 
+@Composable
+private fun CompactZoomChip(
+    onClick: () -> Unit,
+    description: String,
+    content: @Composable () -> Unit
+) {
+    val ext = LocalCineVaultColors.current
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = ext.pillTrack,
+        border = BorderStroke(1.dp, ext.cardBorder),
+        modifier = Modifier
+            .size(28.dp)
+            .semantics { contentDescription = description }
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            content()
+        }
+    }
+}
+
 private suspend fun evalJsSuspend(webView: WebView, script: String): String =
     suspendCancellableCoroutine { cont ->
         webView.post {
@@ -524,9 +941,14 @@ fun CloudFolderPickerDialog(
     title: String,
     rootFolderId: String,
     rootDisplayName: String = "网盘根目录",
-    listFolders: suspend (folderId: String, path: String) -> Result<List<CloudFolderEntry>>,
+    listFolders: suspend (folderId: String, path: String) -> Result<CloudFolderListing>,
     onSelectFolder: (folderId: String, path: String, displayName: String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    mountedFolderIds: Set<String> = emptySet(),
+    mountedFolderPaths: Set<String> = emptySet(),
+    confirmButtonText: String = "选择此目录挂载",
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null
 ) {
     val ext = LocalCineVaultColors.current
     val scope = rememberCoroutineScope()
@@ -538,17 +960,27 @@ fun CloudFolderPickerDialog(
     }
     val currentFolder = folderStack.last()
 
-    var subfolders by remember { mutableStateOf<List<CloudFolderEntry>>(emptyList()) }
+    var listing by remember { mutableStateOf(CloudFolderListing(emptyList())) }
     var loading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    fun isAlreadyMounted(folder: CloudFolderEntry): Boolean {
+        val normPath = folder.path.trim().ifBlank { "/" }
+        val byPath = normPath in mountedFolderPaths
+        val byId = folder.id.isNotBlank() && folder.id != "/" && folder.id in mountedFolderIds &&
+            (normPath == "/" || mountedFolderPaths.isEmpty() || normPath in mountedFolderPaths || folder.id !in setOf("0", "root"))
+        return byPath || byId
+    }
+
+    val currentAlreadyMounted = isAlreadyMounted(currentFolder)
 
     fun loadCurrentFolder(entry: CloudFolderEntry) {
         scope.launch {
             loading = true
             errorMsg = null
             listFolders(entry.id, entry.path)
-                .onSuccess { list ->
-                    subfolders = list
+                .onSuccess { res ->
+                    listing = res
                 }
                 .onFailure { ex ->
                     errorMsg = ex.message ?: "读取文件夹列表失败"
@@ -569,7 +1001,7 @@ fun CloudFolderPickerDialog(
             modifier = Modifier
                 .fillMaxWidth(0.94f)
                 .widthIn(max = 560.dp)
-                .fillMaxHeight(0.82f),
+                .fillMaxHeight(0.84f),
             shape = RoundedCornerShape(20.dp),
             color = ext.card,
             border = BorderStroke(1.dp, ext.cardBorder)
@@ -601,6 +1033,35 @@ fun CloudFolderPickerDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    if (!secondaryActionLabel.isNullOrBlank() && onSecondaryAction != null) {
+                        Surface(
+                            onClick = onSecondaryAction,
+                            shape = CircleShape,
+                            color = ext.pillTrack,
+                            border = BorderStroke(1.dp, ext.cardBorder)
+                        ) {
+                            Text(
+                                text = secondaryActionLabel,
+                                color = ext.textSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    LumoCircleIconButton(
+                        onClick = { loadCurrentFolder(currentFolder) },
+                        size = 34.dp
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "刷新目录",
+                            tint = ext.textPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
                     LumoCircleIconButton(onClick = onDismiss, size = 34.dp) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -620,8 +1081,13 @@ fun CloudFolderPickerDialog(
                         .background(ext.tintedBg.copy(alpha = 0.65f))
                         .padding(horizontal = 16.dp, vertical = 9.dp)
                 ) {
+                    val tipText = if (mountedFolderPaths.isNotEmpty() || mountedFolderIds.isNotEmpty()) {
+                        "已复用当前网盘账号：点选任意新文件夹即可追加挂载，不会影响已添加的文件夹。"
+                    } else {
+                        "提示：点击文件夹可逐层进入子目录，进入专门存放电影/番剧的目录后点击右下角「$confirmButtonText」即可。"
+                    }
                     Text(
-                        text = "提示：强烈建议点进专门存放影视的子目录（如 /影视/4K电影）再挂载，速度更快且避免全盘扫描触发网盘风控。",
+                        text = tipText,
                         color = ext.textPrimary,
                         fontSize = 12.sp,
                         lineHeight = 16.sp
@@ -663,15 +1129,25 @@ fun CloudFolderPickerDialog(
                                     color = ext.textSecondary,
                                     fontSize = 12.5.sp
                                 )
-                                GlassPillButton(
-                                    text = "重试",
-                                    accentText = true,
-                                    onClick = { loadCurrentFolder(currentFolder) }
-                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (!secondaryActionLabel.isNullOrBlank() && onSecondaryAction != null) {
+                                        GlassPillButton(
+                                            text = secondaryActionLabel,
+                                            accentText = true,
+                                            onClick = onSecondaryAction
+                                        )
+                                    }
+                                    GlassPillButton(
+                                        text = "重试",
+                                        accentText = true,
+                                        onClick = { loadCurrentFolder(currentFolder) }
+                                    )
+                                }
                             }
                         }
 
                         else -> {
+                            val subfolders = listing.folders
                             LazyColumn(
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
@@ -716,15 +1192,22 @@ fun CloudFolderPickerDialog(
                                                 .padding(vertical = 36.dp, horizontal = 16.dp),
                                             contentAlignment = Alignment.Center
                                         ) {
+                                            val emptyHint = if (listing.videoCount > 0) {
+                                                "当前目录包含 ${listing.videoCount} 个视频文件，无更深层子文件夹，可直接点击下方「$confirmButtonText」"
+                                            } else {
+                                                "当前目录下没有子文件夹，可直接点击下方「$confirmButtonText」"
+                                            }
                                             Text(
-                                                text = "当前目录下没有子文件夹，可直接点击下方「选择此目录挂载」",
+                                                text = emptyHint,
                                                 color = ext.textSecondary,
-                                                fontSize = 13.sp
+                                                fontSize = 13.sp,
+                                                lineHeight = 18.sp
                                             )
                                         }
                                     }
                                 } else {
                                     itemsIndexed(subfolders, key = { _, item -> "${item.id}:${item.path}" }) { idx, folder ->
+                                        val mounted = isAlreadyMounted(folder)
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -750,6 +1233,21 @@ fun CloudFolderPickerDialog(
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f)
                                             )
+                                            if (mounted) {
+                                                Surface(
+                                                    shape = CircleShape,
+                                                    color = ext.tintedBg
+                                                ) {
+                                                    Text(
+                                                        text = "已添加",
+                                                        color = ext.iconAccent,
+                                                        fontSize = 10.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                    )
+                                                }
+                                                Spacer(Modifier.width(6.dp))
+                                            }
                                             Icon(
                                                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                                                 contentDescription = null,
@@ -779,10 +1277,17 @@ fun CloudFolderPickerDialog(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        val summaryLabel = if (!loading && errorMsg == null) {
+                            "当前目录 · ${listing.folders.size} 个文件夹 / ${listing.videoCount} 个视频"
+                        } else {
+                            "当前目录"
+                        }
                         Text(
-                            text = "当前目录",
+                            text = summaryLabel,
                             color = ext.textSecondary,
-                            fontSize = 11.sp
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = currentFolder.path,
@@ -794,11 +1299,13 @@ fun CloudFolderPickerDialog(
                         )
                     }
                     LumoPrimaryCapsuleButton(
-                        text = "选择此目录挂载",
-                        enabled = !loading && errorMsg == null,
+                        text = if (currentAlreadyMounted) "此目录已添加" else confirmButtonText,
+                        enabled = !loading && errorMsg == null && !currentAlreadyMounted,
                         onClick = {
                             onSelectFolder(currentFolder.id, currentFolder.path, currentFolder.name)
-                        }
+                        },
+                        horizontalPadding = 16.dp,
+                        verticalPadding = 9.dp
                     )
                 }
             }

@@ -56,6 +56,7 @@ data class PlayerSessionMeta(
     val episodes: List<MediaFileEntity> = emptyList(),
     val currentEpisodeIndex: Int = -1,
     val resolvedUrl: String = "",
+    val isNetworkSource: Boolean = false,
     val fallbackBanner: String? = null
 )
 
@@ -107,11 +108,13 @@ class PlayerActivity : ComponentActivity() {
                 syncPhoneScreenOffBrightness(false)
                 syncOrientationLock()
                 rebindBestAvailableSurface()
+                syncActiveDisplayProfileToEngine(isExternal = false)
             },
             onStateChanged = { extState ->
                 syncPhoneScreenOffBrightness(extState.isPhoneScreenOff)
                 syncOrientationLock()
                 rebindBestAvailableSurface()
+                syncActiveDisplayProfileToEngine(isExternal = extState.isPresentationActive)
             },
             onBannerMessage = { msg ->
                 _sessionMeta.update { it.copy(fallbackBanner = msg) }
@@ -187,11 +190,11 @@ class PlayerActivity : ComponentActivity() {
                             container.settingsStore.update { it.copy(lastPlaybackSpeed = spd) }
                         }
                     },
-                    onSetAspectMode = { mode ->
-                        activeEngine?.setAspectMode(mode)
-                        if (mode in io.github.cinevault.player.data.model.AspectMode.PRIMARY_MODES) {
-                            container.settingsStore.update { it.copy(defaultAspectMode = mode.name) }
-                        }
+                    onSetAspectMode = { forExternal, mode ->
+                        updateDisplayProfile(forExternal = forExternal, aspectMode = mode)
+                    },
+                    onSetVideoScale = { forExternal, scale ->
+                        updateDisplayProfile(forExternal = forExternal, videoScale = scale)
                     },
                     onSwitchEngine = { targetEngine -> switchEngineAtCurrentPosition(targetEngine) },
                     onSelectAudio = { id -> activeEngine?.selectAudioTrack(id) },
@@ -199,7 +202,15 @@ class PlayerActivity : ComponentActivity() {
                     onPickExternalSubtitle = { subtitlePicker.launch(arrayOf("*/*")) },
                     onSetSubtitleDelay = { ms -> activeEngine?.setSubtitleDelayMs(ms) },
                     onSetAudioDelay = { ms -> activeEngine?.setAudioDelayMs(ms) },
-                    onUpdateSubtitleStyle = { style -> updateSubtitleStyle(style) },
+                    onUpdateSubtitleStyle = { forExternal, style ->
+                        updateDisplayProfile(forExternal = forExternal, subtitleStyle = style)
+                    },
+                    onResetDisplayProfile = { forExternal ->
+                        resetDisplayProfile(forExternal)
+                    },
+                    onSyncDisplayProfileToOther = { fromExternal ->
+                        syncDisplayProfileToOther(fromExternal)
+                    },
                     onUpdateColorConfig = { cfg -> activeEngine?.setColorConfig(cfg) },
                     onSelectEpisode = { file -> loadLibraryFile(file.id, file.mediaItemId, null) },
                     onSkipIntro = {
@@ -323,6 +334,17 @@ class PlayerActivity : ComponentActivity() {
             }
 
             currentTarget = target
+            val sourceType = source?.let { SourceType.fromString(it.type) }
+            val isLocalSourceType = sourceType in setOf(
+                SourceType.LOCAL_SAF,
+                SourceType.LOCAL_FILES,
+                SourceType.LOCAL_MEDIASTORE
+            )
+            val isNetworkStream = (!isLocalSourceType && sourceType != null) ||
+                file.fileKind == "STRM" ||
+                MediaExtensions.isStrm(file.fileName) ||
+                target.url.startsWith("http://", ignoreCase = true) ||
+                target.url.startsWith("https://", ignoreCase = true)
             _sessionMeta.value = PlayerSessionMeta(
                 title = item?.title ?: file.fileName,
                 subtitle = epSubtitle,
@@ -332,7 +354,8 @@ class PlayerActivity : ComponentActivity() {
                 skipOutroSec = item?.skipOutroSec ?: 0,
                 episodes = siblings,
                 currentEpisodeIndex = epIdx,
-                resolvedUrl = target.url
+                resolvedUrl = target.url,
+                isNetworkSource = isNetworkStream
             )
 
             val settings = container.settingsStore.settings.value
@@ -375,10 +398,15 @@ class PlayerActivity : ComponentActivity() {
         autoFallbackAttempted = false
         cloudLinkRefreshAttempted = false
 
+        val isNetworkExternal = uri.scheme.equals("http", ignoreCase = true) ||
+            uri.scheme.equals("https", ignoreCase = true) ||
+            uri.scheme.equals("rtsp", ignoreCase = true) ||
+            uri.scheme.equals("rtmp", ignoreCase = true)
         _sessionMeta.value = PlayerSessionMeta(
             title = name,
             subtitle = uri.scheme?.uppercase() ?: "EXTERNAL",
-            resolvedUrl = target.url
+            resolvedUrl = target.url,
+            isNetworkSource = isNetworkExternal
         )
 
         val settings = container.settingsStore.settings.value
@@ -415,7 +443,9 @@ class PlayerActivity : ComponentActivity() {
                 httpClient = container.httpClient,
                 initialExternalDisplaySurface = isExtPresentationActive
             )
-            ActiveEngineType.MPV -> MpvPlayerEngine(this, container.proxyServer)
+            ActiveEngineType.MPV -> MpvPlayerEngine(this, container.proxyServer).apply {
+                isExternalDisplaySurface = isExtPresentationActive
+            }
         }
         activeEngine = engine
         applyWindowColorMode(container.settingsStore.settings.value)
@@ -427,7 +457,7 @@ class PlayerActivity : ComponentActivity() {
                     externalDisplayController.syncPlaybackAndSubtitles(
                         playbackState = _playbackState.value,
                         assHandler = handler,
-                        subtitleStyle = container.settingsStore.settings.value.subtitleStyle
+                        subtitleStyle = container.settingsStore.settings.value.effectiveSubtitleStyle(isExternalOutput = true)
                     )
                 }
             }
@@ -435,7 +465,7 @@ class PlayerActivity : ComponentActivity() {
             externalDisplayController.syncPlaybackAndSubtitles(
                 playbackState = _playbackState.value,
                 assHandler = null,
-                subtitleStyle = container.settingsStore.settings.value.subtitleStyle
+                subtitleStyle = container.settingsStore.settings.value.effectiveSubtitleStyle(isExternalOutput = true)
             )
         }
 
@@ -445,7 +475,7 @@ class PlayerActivity : ComponentActivity() {
                 externalDisplayController.syncPlaybackAndSubtitles(
                     playbackState = st,
                     assHandler = _media3AssHandler.value,
-                    subtitleStyle = container.settingsStore.settings.value.subtitleStyle
+                    subtitleStyle = container.settingsStore.settings.value.effectiveSubtitleStyle(isExternalOutput = true)
                 )
 
                 val curSettings = container.settingsStore.settings.value
@@ -528,6 +558,7 @@ class PlayerActivity : ComponentActivity() {
 
         rebindBestAvailableSurface()
         engine.load(target, startPositionMs, container.settingsStore.settings.value)
+        syncActiveDisplayProfileToEngine(isExternal = isExtPresentationActive)
     }
 
     private fun switchEngineAtCurrentPosition(targetEngine: ActiveEngineType) {
@@ -562,13 +593,79 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private fun updateSubtitleStyle(style: SubtitleStyleConfig) {
-        container.settingsStore.update { it.copy(subtitleStyle = style) }
-        activeEngine?.setSubtitleStyle(style)
+    private fun updateDisplayProfile(
+        forExternal: Boolean,
+        aspectMode: io.github.cinevault.player.data.model.AspectMode? = null,
+        videoScale: Float? = null,
+        subtitleStyle: SubtitleStyleConfig? = null
+    ) {
+        container.settingsStore.update { cur ->
+            cur.withDisplayProfile(
+                isExternalOutput = forExternal,
+                aspectMode = aspectMode,
+                videoScale = videoScale,
+                subtitleStyle = subtitleStyle
+            )
+        }
+        val isCurrentlyExternal = externalDisplayController.state.value.isPresentationActive
+        if (forExternal == isCurrentlyExternal) {
+            syncActiveDisplayProfileToEngine(isExternal = isCurrentlyExternal)
+        } else if (forExternal) {
+            externalDisplayController.syncPlaybackAndSubtitles(
+                playbackState = _playbackState.value,
+                assHandler = _media3AssHandler.value,
+                subtitleStyle = container.settingsStore.settings.value.effectiveSubtitleStyle(isExternalOutput = true)
+            )
+        }
+    }
+
+    private fun resetDisplayProfile(forExternal: Boolean) {
+        val defaults = AppSettings()
+        updateDisplayProfile(
+            forExternal = forExternal,
+            aspectMode = defaults.effectiveAspectMode(forExternal),
+            videoScale = defaults.effectiveVideoScale(forExternal),
+            subtitleStyle = defaults.effectiveSubtitleStyle(forExternal)
+        )
+        _sessionMeta.update {
+            it.copy(fallbackBanner = if (forExternal) "已恢复外接输出画面与字幕默认配置" else "已恢复普通 / 镜像画面与字幕默认配置")
+        }
+    }
+
+    private fun syncDisplayProfileToOther(fromExternal: Boolean) {
+        val cur = container.settingsStore.settings.value
+        val srcAspect = cur.effectiveAspectMode(fromExternal)
+        val srcScale = cur.effectiveVideoScale(fromExternal)
+        val srcSub = cur.effectiveSubtitleStyle(fromExternal)
+        updateDisplayProfile(
+            forExternal = !fromExternal,
+            aspectMode = srcAspect,
+            videoScale = srcScale,
+            subtitleStyle = srcSub
+        )
+        _sessionMeta.update {
+            it.copy(
+                fallbackBanner = if (fromExternal) {
+                    "已将外接输出配置同步至普通 / 镜像模式"
+                } else {
+                    "已将普通 / 镜像配置同步至外接输出模式"
+                }
+            )
+        }
+    }
+
+    private fun syncActiveDisplayProfileToEngine(isExternal: Boolean) {
+        val settings = container.settingsStore.settings.value
+        val aspect = settings.effectiveAspectMode(isExternal)
+        val scale = settings.effectiveVideoScale(isExternal)
+        val subStyle = settings.effectiveSubtitleStyle(isExternal)
+        activeEngine?.setAspectMode(aspect)
+        activeEngine?.setVideoScale(scale)
+        activeEngine?.setSubtitleStyle(subStyle)
         externalDisplayController.syncPlaybackAndSubtitles(
-            playbackState = _playbackState.value,
+            playbackState = _playbackState.value.copy(aspectMode = aspect, videoScale = scale),
             assHandler = _media3AssHandler.value,
-            subtitleStyle = style
+            subtitleStyle = settings.effectiveSubtitleStyle(isExternalOutput = true)
         )
     }
 
@@ -576,6 +673,7 @@ class PlayerActivity : ComponentActivity() {
         val useExternal = externalDisplayController.state.value.isPresentationActive && externalSurfaceView != null
         val targetSv = if (useExternal) externalSurfaceView else phoneSurfaceView
         (activeEngine as? Media3PlayerEngine)?.isExternalDisplaySurface = useExternal
+        (activeEngine as? MpvPlayerEngine)?.isExternalDisplaySurface = useExternal
         if (targetSv != null) {
             if (activeSurfaceView !== targetSv) {
                 activeSurfaceView = targetSv

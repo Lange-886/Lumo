@@ -52,6 +52,7 @@ data class PlaybackState(
     val bufferedPositionMs: Long = 0L,
     val speed: Float = 1.0f,
     val aspectMode: AspectMode = AspectMode.FIT,
+    val videoScale: Float = 1.0f,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val audioTracks: List<TrackItem> = emptyList(),
@@ -79,6 +80,7 @@ interface PlayerEngine {
     fun seekBy(deltaMs: Long)
     fun setSpeed(speed: Float)
     fun setAspectMode(mode: AspectMode)
+    fun setVideoScale(scale: Float)
     fun selectAudioTrack(trackId: String)
     fun selectSubtitleTrack(trackId: String?)
     fun addExternalSubtitle(uri: String, displayName: String? = null)

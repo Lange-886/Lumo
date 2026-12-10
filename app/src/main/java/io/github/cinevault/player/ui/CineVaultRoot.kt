@@ -40,12 +40,15 @@ import androidx.compose.ui.unit.sp
 import io.github.cinevault.player.data.local.MediaFileEntity
 import io.github.cinevault.player.data.local.MediaSourceEntity
 import io.github.cinevault.player.data.model.ContinueWatchingItem
+import io.github.cinevault.player.data.model.HomeSectionId
 import io.github.cinevault.player.data.model.MediaType
 import io.github.cinevault.player.data.model.SourceType
 import io.github.cinevault.player.data.scraper.DemoCatalogSeeder
 import io.github.cinevault.player.data.scraper.MediaCategoryClassifier
+import io.github.cinevault.player.data.scraper.sanitizeStillUrl
 import io.github.cinevault.player.data.sync.BackupPreview
 import io.github.cinevault.player.data.vfs.AliyunDriveVfsProvider
+import io.github.cinevault.player.data.vfs.BaiduNetdiskVfsProvider
 import io.github.cinevault.player.data.vfs.EmbyJellyfinClient
 import io.github.cinevault.player.data.vfs.LocalVfsProvider
 import io.github.cinevault.player.data.vfs.MediaExtensions
@@ -59,6 +62,7 @@ import io.github.cinevault.player.di.AppContainer
 import io.github.cinevault.player.player.ActiveEngineType
 import io.github.cinevault.player.player.PlayerActivity
 import io.github.cinevault.player.ui.components.CloudFolderEntry
+import io.github.cinevault.player.ui.components.CloudFolderListing
 import io.github.cinevault.player.ui.components.LumoBrandLogo
 import io.github.cinevault.player.ui.components.LumoConfirmDialog
 import io.github.cinevault.player.ui.components.LumoFloatingBottomNav
@@ -105,6 +109,7 @@ fun CineVaultRoot(
 
     var activeSection by remember { mutableStateOf(AppSection.HOME) }
     var activeCategory by remember { mutableStateOf(LibraryCategoryTab.MOVIES) }
+    var expandedHomeSection by remember { mutableStateOf<HomeSectionId?>(null) }
     var userPickedCategory by remember { mutableStateOf(false) }
     var activeDetailMediaId by remember { mutableStateOf<String?>(null) }
     var showSearchPage by remember { mutableStateOf(false) }
@@ -124,6 +129,7 @@ fun CineVaultRoot(
     val allItems by container.database.mediaItemDao().observeAll().collectAsState(initial = emptyList())
     val allFiles by container.database.mediaFileDao().observeAll().collectAsState(initial = emptyList())
     val sources by container.database.sourceDao().observeAll().collectAsState(initial = emptyList())
+    val allProgress by container.database.progressDao().observeAll().collectAsState(initial = emptyList())
     val inProgress by container.database.progressDao().observeInProgress(16).collectAsState(initial = emptyList())
     val scanStatus by container.scannerAndScraper.scanStatus.collectAsState()
     val updateState by container.appUpdateManager.state.collectAsState()
@@ -138,10 +144,18 @@ fun CineVaultRoot(
     val filesByItemId = remember(allFiles) { allFiles.groupBy { it.mediaItemId ?: "" } }
     val sourceNameMap = remember(sources) { sources.associate { it.id to it.name } }
 
+    LaunchedEffect(scanStatus.lastSummary) {
+        val summary = scanStatus.lastSummary
+        if (!summary.isNullOrBlank() && !scanStatus.isScanning) {
+            Toast.makeText(context, summary, Toast.LENGTH_LONG).show()
+            container.scannerAndScraper.dismissSummary()
+        }
+    }
+
     fun triggerOneTapLumoSync() {
         when {
             scanStatus.isScanning -> {
-                Toast.makeText(context, "正在执行扫描与海报补全，可在首页进度条点击取消", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "正在执行增量扫描，可在首页进度条点击取消", Toast.LENGTH_SHORT).show()
             }
             sources.isEmpty() -> {
                 activeDetailMediaId = null
@@ -150,7 +164,7 @@ fun CineVaultRoot(
                 Toast.makeText(context, "请先在「来源」中添加本地目录或网络媒体源", Toast.LENGTH_SHORT).show()
             }
             else -> {
-                Toast.makeText(context, "已一键启动：深度整理、全源扫描与海报补全…", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "正在增量扫描视频源变更（仅匹配新增海报）…", Toast.LENGTH_SHORT).show()
                 container.scannerAndScraper.launchOneTapSyncAndScrape()
             }
         }
@@ -189,7 +203,7 @@ fun CineVaultRoot(
                 title = item.title,
                 subtitle = epLabel,
                 posterUrl = item.posterUrl,
-                backdropUrl = file?.stillUrl ?: item.backdropUrl,
+                backdropUrl = sanitizeStillUrl(file?.stillUrl) ?: item.backdropUrl,
                 mediaType = MediaType.fromString(item.mediaType),
                 year = item.year,
                 genres = item.genres,
@@ -252,6 +266,7 @@ fun CineVaultRoot(
     val testConnectionHandler: suspend (SourceType, io.github.cinevault.player.data.model.SourceConfig) -> Result<String> = { type, cfg ->
         when (type) {
             SourceType.QUARK -> QuarkCloudVfsProvider(cfg, container.httpClient).testConnection()
+            SourceType.BAIDU -> BaiduNetdiskVfsProvider(cfg, container.httpClient).testConnection()
             SourceType.PAN115 -> Pan115VfsProvider(cfg, container.httpClient).testConnection()
             SourceType.ALIYUN -> AliyunDriveVfsProvider(cfg, container.httpClient).testConnection()
             SourceType.SMB -> SmbVfsProvider(cfg).testConnection()
@@ -270,72 +285,78 @@ fun CineVaultRoot(
         io.github.cinevault.player.data.model.SourceConfig,
         String,
         String
-    ) -> Result<List<CloudFolderEntry>> = { type, cfg, folderId, path ->
+    ) -> Result<CloudFolderListing> = { type, cfg, folderId, path ->
         runCatching {
-            when (type) {
-                SourceType.QUARK -> {
-                    QuarkCloudVfsProvider(cfg, container.httpClient)
-                        .listDirectoryByFid(folderId, path)
-                        .filter { it.isDirectory }
-                        .map { f ->
-                            CloudFolderEntry(
-                                id = QuarkCloudVfsProvider.extractFidFromCloudId(f.extraUri.orEmpty()),
-                                name = f.name,
-                                path = f.path
-                            )
-                        }
-                }
-
-                SourceType.PAN115 -> {
-                    Pan115VfsProvider(cfg, container.httpClient)
-                        .listDirectoryByCid(folderId, path)
-                        .filter { it.isDirectory }
-                        .map { f ->
-                            CloudFolderEntry(
-                                id = f.extraUri?.removePrefix(Pan115VfsProvider.CLOUD_ID_PREFIX)?.trim().orEmpty(),
-                                name = f.name,
-                                path = f.path
-                            )
-                        }
-                }
-
-                SourceType.ALIYUN -> {
-                    AliyunDriveVfsProvider(cfg, container.httpClient)
-                        .listDirectoryByFolderId(folderId, path)
-                        .filter { it.isDirectory }
-                        .map { f ->
-                            CloudFolderEntry(
-                                id = AliyunDriveVfsProvider.parseCloudId(f.extraUri.orEmpty()).second,
-                                name = f.name,
-                                path = f.path
-                            )
-                        }
-                }
-
-                SourceType.WEBDAV -> {
-                    val endpointPath = runCatching { java.net.URI(cfg.baseUrl.trim()).path }
-                        .getOrNull()
-                        ?.let { WebDavXmlParser.normalizePath(it) }
-                        ?: "/"
-                    WebDavVfsProvider(cfg, container.httpClient)
-                        .listDirectory(folderId)
-                        .filter { it.isDirectory }
-                        .map { f ->
-                            val rel = if (endpointPath != "/" && f.path.startsWith("$endpointPath/")) {
-                                f.path.removePrefix(endpointPath)
-                            } else {
-                                f.path
-                            }
-                            CloudFolderEntry(
-                                id = f.path,
-                                name = f.name,
-                                path = WebDavXmlParser.normalizePath(rel)
-                            )
-                        }
-                }
-
+            val rawFiles: List<VfsFile> = when (type) {
+                SourceType.QUARK -> QuarkCloudVfsProvider(cfg, container.httpClient).listDirectoryByFid(folderId, path)
+                SourceType.BAIDU -> BaiduNetdiskVfsProvider(cfg, container.httpClient).listDirectoryByPath(folderId, path)
+                SourceType.PAN115 -> Pan115VfsProvider(cfg, container.httpClient).listDirectoryByCid(folderId, path)
+                SourceType.ALIYUN -> AliyunDriveVfsProvider(cfg, container.httpClient).listDirectoryByFolderId(folderId, path)
+                SourceType.WEBDAV -> WebDavVfsProvider(cfg, container.httpClient).listDirectory(folderId)
                 else -> emptyList()
             }
+
+            val endpointPath = if (type == SourceType.WEBDAV) {
+                runCatching { java.net.URI(cfg.baseUrl.trim()).path }
+                    .getOrNull()
+                    ?.let { WebDavXmlParser.normalizePath(it) }
+                    ?: "/"
+            } else {
+                "/"
+            }
+
+            val folders = rawFiles.filter { it.isDirectory }.map { f ->
+                when (type) {
+                    SourceType.QUARK -> CloudFolderEntry(
+                        id = QuarkCloudVfsProvider.extractFidFromCloudId(f.extraUri.orEmpty()),
+                        name = f.name,
+                        path = f.path
+                    )
+
+                    SourceType.BAIDU -> {
+                        val (_, realBaiduPath) = BaiduNetdiskVfsProvider.parseCloudId(f.extraUri.orEmpty())
+                        CloudFolderEntry(
+                            id = realBaiduPath.ifBlank { f.path },
+                            name = f.name,
+                            path = realBaiduPath.ifBlank { f.path }
+                        )
+                    }
+
+                    SourceType.PAN115 -> CloudFolderEntry(
+                        id = f.extraUri?.removePrefix(Pan115VfsProvider.CLOUD_ID_PREFIX)?.trim().orEmpty(),
+                        name = f.name,
+                        path = f.path
+                    )
+
+                    SourceType.ALIYUN -> CloudFolderEntry(
+                        id = AliyunDriveVfsProvider.parseCloudId(f.extraUri.orEmpty()).second,
+                        name = f.name,
+                        path = f.path
+                    )
+
+                    SourceType.WEBDAV -> {
+                        val rel = if (endpointPath != "/" && f.path.startsWith("$endpointPath/")) {
+                            f.path.removePrefix(endpointPath)
+                        } else {
+                            f.path
+                        }
+                        CloudFolderEntry(
+                            id = f.path,
+                            name = f.name,
+                            path = WebDavXmlParser.normalizePath(rel)
+                        )
+                    }
+
+                    else -> CloudFolderEntry(id = f.path, name = f.name, path = f.path)
+                }
+            }
+            val videoCount = rawFiles.count { !it.isDirectory && MediaExtensions.isPlayableMedia(it.name) }
+            val otherFileCount = rawFiles.count { !it.isDirectory && !MediaExtensions.isPlayableMedia(it.name) }
+            CloudFolderListing(
+                folders = folders,
+                videoCount = videoCount,
+                otherFileCount = otherFileCount
+            )
         }
     }
 
@@ -355,8 +376,58 @@ fun CineVaultRoot(
         }
     }
 
-    LaunchedEffect(activeDetailMediaId) {
-        if (activeDetailMediaId == null) {
+    val updateSourceConfigHandler: (MediaSourceEntity, String, io.github.cinevault.player.data.model.SourceConfig, Boolean) -> Unit =
+        { source, newName, newConfig, shouldRescan ->
+            scope.launch {
+                val oldConfig = runCatching {
+                    json.decodeFromString<io.github.cinevault.player.data.model.SourceConfig>(source.configJson)
+                }.getOrDefault(io.github.cinevault.player.data.model.SourceConfig())
+                val updated = source.copy(
+                    name = newName.ifBlank { source.name },
+                    configJson = json.encodeToString(newConfig)
+                )
+                container.database.sourceDao().upsert(updated)
+
+                // If cloud credentials were refreshed, keep sibling mounted folders of the same account in sync
+                val sType = SourceType.fromString(source.type)
+                val credentialsChanged = sType.isCloudDrive && (
+                    (newConfig.authCookie.isNotBlank() && newConfig.authCookie != oldConfig.authCookie) ||
+                        (newConfig.refreshToken.isNotBlank() && newConfig.refreshToken != oldConfig.refreshToken) ||
+                        (newConfig.accessToken.isNotBlank() && newConfig.accessToken != oldConfig.accessToken)
+                    )
+                if (credentialsChanged) {
+                    val siblings = container.database.sourceDao().getAll()
+                        .filter { it.id != source.id && it.type == source.type }
+                    for (sib in siblings) {
+                        val sibCfg = runCatching {
+                            json.decodeFromString<io.github.cinevault.player.data.model.SourceConfig>(sib.configJson)
+                        }.getOrNull() ?: continue
+                        val sameAccount = (oldConfig.authCookie.isNotBlank() && sibCfg.authCookie == oldConfig.authCookie) ||
+                            (oldConfig.refreshToken.isNotBlank() && sibCfg.refreshToken == oldConfig.refreshToken) ||
+                            (oldConfig.accessToken.isNotBlank() && sibCfg.accessToken == oldConfig.accessToken)
+                        if (sameAccount) {
+                            val syncedCfg = sibCfg.copy(
+                                authCookie = newConfig.authCookie.ifBlank { sibCfg.authCookie },
+                                accessToken = newConfig.accessToken.ifBlank { sibCfg.accessToken },
+                                refreshToken = newConfig.refreshToken.ifBlank { sibCfg.refreshToken },
+                                userAgent = newConfig.userAgent.ifBlank { sibCfg.userAgent }
+                            )
+                            container.database.sourceDao().upsert(sib.copy(configJson = json.encodeToString(syncedCfg)))
+                        }
+                    }
+                }
+
+                if (shouldRescan) {
+                    Toast.makeText(context, "已更新「${updated.name}」，正在重新扫描…", Toast.LENGTH_SHORT).show()
+                    container.scannerAndScraper.launchScanSource(updated)
+                } else {
+                    Toast.makeText(context, "已更新「${updated.name}」配置", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+    LaunchedEffect(activeDetailMediaId, activeSection, showSearchPage) {
+        if (activeDetailMediaId == null && (activeSection != AppSection.HOME || showSearchPage)) {
             onDetailLightStatusBarChanged(null)
         }
     }
@@ -383,7 +454,7 @@ fun CineVaultRoot(
                         files = detailFiles,
                         progressMap = progressMap,
                         sourceNameMap = sourceNameMap,
-                        hasTmdbKey = settings.tmdbApiKey.isNotBlank(),
+                        hasTmdbKey = settings.hasTmdbAccess,
                         onBack = { activeDetailMediaId = null },
                         onPlayFile = { fid, mid, eng -> launchPlayer(fid, mid, eng) },
                         onToggleFavorite = { fav ->
@@ -424,9 +495,44 @@ fun CineVaultRoot(
                                 onDetailLightStatusBarChanged(isLightTop)
                             }
                         },
+                        onEnrichSeasonEpisodes = { mid, season ->
+                            container.scannerAndScraper.enrichSeasonEpisodesIfNeeded(mid, season)
+                        },
                         onSearchTmdb = { q -> container.scannerAndScraper.searchMetadataCandidates(q) },
                         onApplyManualMatch = { tmdbId, mType, qHint ->
                             container.scannerAndScraper.manualRematchItem(detailId, tmdbId, mType, qHint)
+                        },
+                        onRenameDisplayOnly = { newTitle, newYear, newType, alsoRematch ->
+                            container.scannerAndScraper.renameItemDisplayOnly(
+                                itemId = detailId,
+                                newTitle = newTitle,
+                                newYear = newYear,
+                                newType = newType,
+                                alsoRematchPoster = alsoRematch
+                            )
+                        },
+                        onFetchCandidateSeasons = { tmdbId, mType ->
+                            container.scannerAndScraper.fetchCandidateSeasons(tmdbId, mType)
+                        },
+                        onFetchCandidateSeasonEpisodes = { tmdbId, seasonNum ->
+                            container.scannerAndScraper.fetchCandidateSeasonEpisodes(tmdbId, seasonNum)
+                        },
+                        onApplyManualMatchWithEpisodes = { tmdbId, mType, qHint, bindings ->
+                            container.scannerAndScraper.manualRematchItemWithEpisodes(
+                                currentItemId = detailId,
+                                tmdbId = tmdbId,
+                                mediaType = mType,
+                                queryHint = qHint,
+                                fileEpisodeBindings = bindings
+                            )
+                        },
+                        onUpdateFileDisplayAndEpisode = { fileId, customTitle, seasonNum, epNum ->
+                            container.scannerAndScraper.updateFileDisplayAndEpisode(
+                                fileId = fileId,
+                                customDisplayTitle = customTitle,
+                                seasonNumber = seasonNum,
+                                episodeNumber = epNum
+                            )
                         }
                     )
                 } else if (showSearchPage) {
@@ -441,7 +547,7 @@ fun CineVaultRoot(
                 } else {
                     when (activeSection) {
                         AppSection.HOME -> {
-                            inChildSubPage = false
+                            inChildSubPage = expandedHomeSection != null
                             LibraryScreen(
                                 isTablet = isTablet,
                                 selectedCategory = activeCategory,
@@ -449,10 +555,23 @@ fun CineVaultRoot(
                                     userPickedCategory = true
                                     activeCategory = it
                                 },
+                                settings = settings,
+                                onUpdateSettings = { container.settingsStore.update(it) },
                                 allItems = allItems,
                                 filesByItemId = filesByItemId,
+                                allProgress = allProgress,
                                 continueWatching = continueWatching,
                                 scanStatus = scanStatus,
+                                externalExpandedSection = expandedHomeSection,
+                                onExpandedSectionChanged = { sec ->
+                                    expandedHomeSection = sec
+                                    inChildSubPage = sec != null
+                                },
+                                onLightStatusBarChanged = { isLightTop ->
+                                    if (!isTablet) {
+                                        onDetailLightStatusBarChanged(isLightTop)
+                                    }
+                                },
                                 onOpenDetail = { activeDetailMediaId = it },
                                 onResumeFile = { fid, mid -> launchPlayer(fid, mid) },
                                 onPlayItem = { item -> playFirstFileOfItem(item.id) },
@@ -474,6 +593,7 @@ fun CineVaultRoot(
                             isScanning = scanStatus.isScanning,
                             onBack = null,
                             onAddSource = addSourceHandler,
+                            onUpdateSourceConfig = updateSourceConfigHandler,
                             onPickSafDirectory = onRequestSafDirectory,
                             onPickLocalVideoFiles = onRequestLocalVideoFiles,
                             onAddMediaStoreSource = onRequestLocalVideoPermission,
@@ -487,6 +607,13 @@ fun CineVaultRoot(
                             },
                             onDeleteSource = { src ->
                                 scope.launch {
+                                    // Preserve posters of items in this source inside permanent PosterVault before removing
+                                    val sourceItems = container.database.mediaItemDao().getAll().filter { it.sourceId == src.id }
+                                    for (item in sourceItems) {
+                                        if (!item.posterUrl.isNullOrBlank() && !container.posterVault.isVaultUri(item.posterUrl)) {
+                                            runCatching { container.posterVault.archiveItem(item, forceReplace = false) }
+                                        }
+                                    }
                                     container.database.mediaFileDao().deleteBySourceId(src.id)
                                     container.database.mediaItemDao().deleteBySourceId(src.id)
                                     container.database.sourceDao().deleteById(src.id)
@@ -520,8 +647,8 @@ fun CineVaultRoot(
                             onBack = null,
                             onUpdateSettings = { container.settingsStore.update(it) },
                             onRescanAll = {
-                                Toast.makeText(context, "开始刷新全部来源…", Toast.LENGTH_SHORT).show()
-                                container.scannerAndScraper.launchScanAllEnabledSources()
+                                Toast.makeText(context, "开始补全缺失海报与单集剧照…", Toast.LENGTH_SHORT).show()
+                                container.scannerAndScraper.launchRefreshPosters(forceAll = false)
                             },
                             onClearProgress = {
                                 scope.launch {
@@ -531,9 +658,18 @@ fun CineVaultRoot(
                             },
                             onLoadCacheStats = { container.backupAndCacheManager.computeStats() },
                             onClearMediaCaches = { container.backupAndCacheManager.clearMediaCaches() },
+                            onLoadPosterVault = {
+                                container.posterVault.listVaultRecords(container.database.mediaItemDao().getAll())
+                            },
+                            onDeletePosterVaultEntries = { keys ->
+                                container.posterVault.deleteVaultEntries(keys, container.database)
+                            },
                             onExportBackup = onRequestExportBackup,
                             onImportBackup = onRequestImportBackup,
                             onSyncWebDav = { container.webDavSyncManager.syncBidirectional() },
+                            onTestTmdbConnection = { draftSettings ->
+                                container.tmdbClient.testConnection(draftSettings)
+                            },
                             onCheckUpdates = { container.appUpdateManager.checkForUpdates(manual = true) },
                             onSubPageStateChanged = { inChildSubPage = it }
                         )
@@ -543,76 +679,36 @@ fun CineVaultRoot(
         }
 
         if (isTablet) {
-            // Tablet / Wide Landscape: Exact Lumo UI v2 Left Navigation Sidebar (Pages 7-10)
+            // Tablet / Wide Landscape: Compact Left Navigation Sidebar (ONLY 播放 / 来源 / 设置)
+            val isCompactHeight = maxHeight < 500.dp
+            val sidebarWidth = if (isCompactHeight) 168.dp else 196.dp
+            val sidebarVPadding = if (isCompactHeight) 14.dp else 20.dp
             Row(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
                 Column(
                     modifier = Modifier
-                        .width(196.dp)
+                        .width(sidebarWidth)
                         .fillMaxHeight()
                         .background(ext.sidebar)
-                        .padding(horizontal = 14.dp, vertical = 20.dp)
+                        .padding(horizontal = 12.dp, vertical = sidebarVPadding)
                 ) {
                     LumoBrandLogo(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { triggerOneTapLumoSync() }
                             .padding(horizontal = 10.dp, vertical = 4.dp),
-                        textSizeSp = 21f
+                        textSizeSp = 20f
                     )
-                    Spacer(Modifier.height(26.dp))
+                    Spacer(Modifier.height(if (isCompactHeight) 16.dp else 24.dp))
 
                     LumoSidebarNavItem(
-                        label = "电影",
-                        icon = LumoIconType.MOVIE_FILM,
-                        selected = activeSection == AppSection.HOME && activeCategory == LibraryCategoryTab.MOVIES && activeDetailMediaId == null && !showSearchPage,
+                        label = "播放",
+                        icon = LumoIconType.HOME,
+                        selected = activeSection == AppSection.HOME && activeDetailMediaId == null && !showSearchPage,
                         onClick = {
                             activeDetailMediaId = null
                             showSearchPage = false
                             inChildSubPage = false
-                            userPickedCategory = true
-                            activeCategory = LibraryCategoryTab.MOVIES
-                            activeSection = AppSection.HOME
-                        }
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    LumoSidebarNavItem(
-                        label = "电视剧",
-                        icon = LumoIconType.TV_SERIES,
-                        selected = activeSection == AppSection.HOME && activeCategory == LibraryCategoryTab.SERIES && activeDetailMediaId == null && !showSearchPage,
-                        onClick = {
-                            activeDetailMediaId = null
-                            showSearchPage = false
-                            inChildSubPage = false
-                            userPickedCategory = true
-                            activeCategory = LibraryCategoryTab.SERIES
-                            activeSection = AppSection.HOME
-                        }
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    LumoSidebarNavItem(
-                        label = "动漫",
-                        icon = LumoIconType.ANIME_SPARK,
-                        selected = activeSection == AppSection.HOME && activeCategory == LibraryCategoryTab.ANIME && activeDetailMediaId == null && !showSearchPage,
-                        onClick = {
-                            activeDetailMediaId = null
-                            showSearchPage = false
-                            inChildSubPage = false
-                            userPickedCategory = true
-                            activeCategory = LibraryCategoryTab.ANIME
-                            activeSection = AppSection.HOME
-                        }
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    LumoSidebarNavItem(
-                        label = "其他",
-                        icon = LumoIconType.OTHER_GRID,
-                        selected = activeSection == AppSection.HOME && activeCategory == LibraryCategoryTab.OTHER && activeDetailMediaId == null && !showSearchPage,
-                        onClick = {
-                            activeDetailMediaId = null
-                            showSearchPage = false
-                            inChildSubPage = false
-                            userPickedCategory = true
-                            activeCategory = LibraryCategoryTab.OTHER
+                            expandedHomeSection = null
                             activeSection = AppSection.HOME
                         }
                     )
@@ -621,12 +717,12 @@ fun CineVaultRoot(
                     HorizontalDivider(
                         thickness = 0.8.dp,
                         color = ext.hairline,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp)
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp)
                     )
 
                     LumoSidebarNavItem(
-                        label = "添加来源",
-                        icon = LumoIconType.PLUS,
+                        label = "来源",
+                        icon = LumoIconType.NAS,
                         selected = activeSection == AppSection.SOURCES && activeDetailMediaId == null,
                         onClick = {
                             activeDetailMediaId = null
@@ -663,8 +759,12 @@ fun CineVaultRoot(
                 )
             }
             Box(modifier = Modifier.fillMaxSize()) {
+                val isEdgeToEdgeHome = activeDetailMediaId == null &&
+                    !showSearchPage &&
+                    activeSection == AppSection.HOME &&
+                    expandedHomeSection == null
                 mainContent(
-                    if (activeDetailMediaId != null) {
+                    if (activeDetailMediaId != null || isEdgeToEdgeHome) {
                         Modifier.fillMaxSize()
                     } else {
                         Modifier.fillMaxSize().safeDrawingPadding()
@@ -677,6 +777,7 @@ fun CineVaultRoot(
                         onSelect = { id ->
                             activeDetailMediaId = null
                             showSearchPage = false
+                            expandedHomeSection = null
                             inChildSubPage = false
                             activeSection = AppSection.valueOf(id)
                         },

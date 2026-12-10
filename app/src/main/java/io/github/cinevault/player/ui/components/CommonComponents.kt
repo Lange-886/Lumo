@@ -49,6 +49,7 @@ import io.github.cinevault.player.data.local.MediaFileEntity
 import io.github.cinevault.player.data.local.MediaItemEntity
 import io.github.cinevault.player.data.model.ContinueWatchingItem
 import io.github.cinevault.player.data.model.MediaType
+import io.github.cinevault.player.data.scraper.sanitizeStillUrl
 import io.github.cinevault.player.ui.theme.LocalCineVaultColors
 import kotlinx.coroutines.delay
 
@@ -61,10 +62,13 @@ fun CinemaArtwork(
     imageUrl: String?,
     title: String,
     fallbackFile: MediaFileEntity? = null,
+    fallbackImageUrl: String? = null,
     preferEmbeddedCover: Boolean = false,
     isSeries: Boolean = false,
     showFallbackText: Boolean = false,
     variantOverride: Int? = null,
+    contentAlignment: Alignment = Alignment.Center,
+    fallbackAlignment: Alignment = Alignment.TopCenter,
     modifier: Modifier = Modifier
 ) {
     val ext = LocalCineVaultColors.current
@@ -73,19 +77,23 @@ fun CinemaArtwork(
         (context.applicationContext as? CineVaultApp)?.container?.videoThumbnailer
     }
 
-    var primaryLoaded by remember(imageUrl) { mutableStateOf(false) }
-    var primaryFailed by remember(imageUrl) { mutableStateOf(false) }
+    val cleanPrimaryUrl = remember(imageUrl) { sanitizeStillUrl(imageUrl) }
+    val cleanFallbackUrl = remember(fallbackImageUrl) { sanitizeStillUrl(fallbackImageUrl) }
+
+    var primaryLoaded by remember(cleanPrimaryUrl) { mutableStateOf(false) }
+    var primaryFailed by remember(cleanPrimaryUrl) { mutableStateOf(false) }
+    var fallbackLoaded by remember(cleanFallbackUrl) { mutableStateOf(false) }
 
     var localFrameUri by remember(fallbackFile?.id, fallbackFile?.stillUrl, preferEmbeddedCover) {
         mutableStateOf(
-            fallbackFile?.stillUrl?.takeIf { it.isNotBlank() }
+            sanitizeStillUrl(fallbackFile?.stillUrl)
                 ?: fallbackFile?.id?.let { thumbnailer?.getCachedFrameUri(it) }
         )
     }
 
-    LaunchedEffect(imageUrl, primaryLoaded, primaryFailed, fallbackFile?.id, preferEmbeddedCover) {
+    LaunchedEffect(cleanPrimaryUrl, primaryLoaded, primaryFailed, fallbackFile?.id, preferEmbeddedCover) {
         if (fallbackFile == null || thumbnailer == null || !localFrameUri.isNullOrBlank()) return@LaunchedEffect
-        if (!imageUrl.isNullOrBlank() && !primaryFailed) {
+        if (!cleanPrimaryUrl.isNullOrBlank() && !primaryFailed) {
             // Give fast domestic poster CDN 550ms head start; if still downloading, extract local video frame underneath!
             delay(550L)
             if (primaryLoaded) return@LaunchedEffect
@@ -101,7 +109,7 @@ fun CinemaArtwork(
         ),
         contentAlignment = Alignment.Center
     ) {
-        if (!primaryLoaded && !frameLoaded) {
+        if (!primaryLoaded && !frameLoaded && !fallbackLoaded) {
             LumoOutlineIcon(
                 type = if (isSeries) LumoIconType.TV_SERIES else LumoIconType.MOVIE_FILM,
                 tint = ext.textSecondary.copy(alpha = 0.24f),
@@ -110,23 +118,37 @@ fun CinemaArtwork(
             )
         }
 
-        // Layer 1: Local video frame / embedded cover fallback (shown whenever primary poster hasn't loaded yet)
+        // Layer 0: Fallback poster artwork (e.g. show poster for episode cards / continue hero when no 16:9 frame exists)
+        if (!primaryLoaded && !frameLoaded && !cleanFallbackUrl.isNullOrBlank() && cleanFallbackUrl != cleanPrimaryUrl) {
+            AsyncImage(
+                model = cleanFallbackUrl,
+                contentDescription = title,
+                contentScale = ContentScale.Crop,
+                alignment = fallbackAlignment,
+                onSuccess = { fallbackLoaded = true },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Layer 1: Local verified non-black video frame / embedded cover fallback
         if (!primaryLoaded && !localFrameUri.isNullOrBlank()) {
             AsyncImage(
                 model = localFrameUri,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
+                alignment = contentAlignment,
                 onSuccess = { frameLoaded = true },
                 modifier = Modifier.fillMaxSize()
             )
         }
 
-        // Layer 2: Official / Local High-Res Poster (seamless top layer)
-        if (!imageUrl.isNullOrBlank() && !primaryFailed) {
+        // Layer 2: Official / Local High-Res Poster or Episode Still (seamless top layer)
+        if (!cleanPrimaryUrl.isNullOrBlank() && !primaryFailed) {
             AsyncImage(
-                model = imageUrl,
+                model = cleanPrimaryUrl,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
+                alignment = contentAlignment,
                 onSuccess = { primaryLoaded = true },
                 onError = {
                     primaryLoaded = false

@@ -1,15 +1,33 @@
 package io.github.cinevault.player
 
+import io.github.cinevault.player.data.local.MediaSourceEntity
+import io.github.cinevault.player.data.model.SourceConfig
+import io.github.cinevault.player.data.model.SourceType
 import io.github.cinevault.player.data.vfs.AliyunDriveVfsProvider
+import io.github.cinevault.player.data.vfs.BaiduNetdiskVfsProvider
 import io.github.cinevault.player.data.vfs.CloudRateLimiter
 import io.github.cinevault.player.data.vfs.Pan115VfsProvider
 import io.github.cinevault.player.data.vfs.QuarkCloudVfsProvider
+import io.github.cinevault.player.ui.components.buildFocusQrCardJs
+import io.github.cinevault.player.ui.components.buildSetZoomJs
 import io.github.cinevault.player.ui.components.has115AuthCookie
+import io.github.cinevault.player.ui.components.hasBaiduAuthCookie
+import io.github.cinevault.player.ui.components.hasBaiduFullSessionCookie
 import io.github.cinevault.player.ui.components.hasQuarkAuthCookie
+import io.github.cinevault.player.ui.components.hasQuarkFullSessionCookie
 import io.github.cinevault.player.ui.components.mergeRawCookieStrings
+import io.github.cinevault.player.ui.screens.sources.DirectCloudBrand
 import io.github.cinevault.player.ui.screens.sources.appendEncodedWebDavSubpath
+import io.github.cinevault.player.ui.screens.sources.buildAdditionalCloudFolderConfig
+import io.github.cinevault.player.ui.screens.sources.buildAdditionalFolderSourceName
+import io.github.cinevault.player.ui.screens.sources.buildCloudRootBrowsingConfig
+import io.github.cinevault.player.ui.screens.sources.extractMountedCloudFolderKeys
+import io.github.cinevault.player.ui.screens.sources.findReusableCloudConfig
+import io.github.cinevault.player.ui.screens.sources.formatMountedCloudFolderDisplay
 import java.net.URI
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -296,14 +314,187 @@ class CloudDriveProvidersTest {
     }
 
     @Test
-    fun `cookie auth detectors, WebDAV subpath encoding, and CloudRateLimiter work reliably`() {
-        val quarkMerged = mergeRawCookieStrings("kps=123; pus=tok_pus", "__puus=live_puus")
-        assertTrue(hasQuarkAuthCookie(quarkMerged))
+    fun `Quark sort response also detects folders via file_type 0 when dir flag omitted`() {
+        val rawJson = """
+            {
+              "status": 200,
+              "code": 0,
+              "data": {
+                "list": [
+                  {
+                    "fid": "dir_movies_99",
+                    "file_name": "4K电影库",
+                    "file_type": 0,
+                    "size": 0
+                  },
+                  {
+                    "fid": "file_movie_01",
+                    "file_name": "Inception.2010.2160p.mkv",
+                    "file_type": 1,
+                    "size": 10737418240
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val page = QuarkCloudVfsProvider.parseSortResponse(rawJson, "/")
+        assertEquals(2, page.items.size)
+        assertTrue(page.items[0].isDirectory)
+        assertEquals("dir_movies_99", page.directoryIdsByPath["/4K电影库"])
+        assertFalse(page.items[1].isDirectory)
+    }
+
+    @Test
+    fun `Quark upgrades generic browser UA to PC client UA and parses v2 play fallback streams`() {
+        val upgraded = QuarkCloudVfsProvider.resolveDownloadUserAgent(QuarkCloudVfsProvider.DEFAULT_DESKTOP_UA)
+        assertTrue(upgraded.contains("quark-cloud-drive/"))
+
+        val customQuarkUa = "Mozilla/5.0 quark-cloud-drive/3.15.0 Electron/24.0"
+        assertEquals(customQuarkUa, QuarkCloudVfsProvider.resolveDownloadUserAgent(customQuarkUa))
+
+        val playJson = """
+            {
+              "status": 200,
+              "code": 0,
+              "data": {
+                "video_list": [
+                  {
+                    "resolution": "high",
+                    "video_info": { "url": "https://video-play-h-zb.drive.quark.cn/high.m3u8", "format": "m3u8" }
+                  },
+                  {
+                    "resolution": "4k",
+                    "video_info": { "url": "https://video-play-c-zb.drive.quark.cn/4k.mp4", "format": "mov,mp4" }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val target = QuarkCloudVfsProvider.parseVideoPlayResponse(
+            bodyJson = playJson,
+            cookie = "__puus=test123",
+            fileName = "Avatar.2025.mp4"
+        )
+        assertNotNull(target)
+        assertEquals("https://video-play-c-zb.drive.quark.cn/4k.mp4", target!!.url)
+        assertEquals("video/mp4", target.mimeType)
+        assertTrue(target.headers["User-Agent"]!!.contains("quark-cloud-drive/"))
+    }
+
+    @Test
+    fun `Baidu Netdisk list, OpenAPI dlink, and PCS locatedownload responses parse accurately`() {
+        val listJson = """
+            {
+              "errno": 0,
+              "list": [
+                {
+                  "fs_id": 100200300,
+                  "path": "/影视/动漫番剧",
+                  "server_filename": "动漫番剧",
+                  "isdir": 1,
+                  "size": 0,
+                  "server_mtime": 1718000000
+                },
+                {
+                  "fs_id": 9988776655,
+                  "path": "/影视/Frieren.S01E01.2160p.mkv",
+                  "server_filename": "Frieren.S01E01.2160p.mkv",
+                  "isdir": 0,
+                  "size": 5368709120,
+                  "server_mtime": 1718000500
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val page = BaiduNetdiskVfsProvider.parseListResponse(listJson, "/")
+        assertEquals(0, page.errno)
+        assertEquals(2, page.items.size)
+        assertTrue(page.items[0].isDirectory)
+        assertEquals("/影视/动漫番剧", page.directoryPathsByVirtual["/动漫番剧"])
+        assertEquals("cloudid:100200300|/影视/动漫番剧", page.items[0].extraUri)
+
+        val video = page.items[1]
+        assertFalse(video.isDirectory)
+        assertEquals(5368709120L, video.size)
+        assertEquals("video/x-matroska", video.mimeType)
+        assertEquals("9988776655" to "/影视/Frieren.S01E01.2160p.mkv", BaiduNetdiskVfsProvider.parseCloudId(video.extraUri!!))
+
+        val errPage = BaiduNetdiskVfsProvider.parseListResponse("""{"errno":-6,"errmsg":"not login"}""", "/")
+        assertEquals(-6, errPage.errno)
+        assertTrue(BaiduNetdiskVfsProvider.formatBaiduError(-6, "").contains("登录已失效"))
+
+        val metasJson = """
+            {
+              "errno": 0,
+              "list": [
+                {
+                  "fs_id": 9988776655,
+                  "filename": "Frieren.S01E01.2160p.mkv",
+                  "dlink": "https://d.pcs.baidu.com/file/abc123?fid=9988776655"
+                }
+              ]
+            }
+        """.trimIndent()
+        val dlinkTarget = BaiduNetdiskVfsProvider.parseFileMetasDlink(
+            bodyJson = metasJson,
+            accessToken = "open_tok_xyz",
+            fileName = "Frieren.S01E01.2160p.mkv"
+        )
+        assertNotNull(dlinkTarget)
+        assertTrue(dlinkTarget!!.url.contains("access_token=open_tok_xyz"))
+        assertEquals("pan.baidu.com", dlinkTarget.headers["User-Agent"])
+
+        val locateJson = """
+            {
+              "urls": [
+                {"url": "http://cdn1.baidupcs.com/file/frieren.mkv"},
+                {"url": "https://d11.baidupcs.com/file/frieren.mkv?sign=ok"}
+              ]
+            }
+        """.trimIndent()
+        val cookie = "BDUSS=bduss_secret; STOKEN=stoken_secret"
+        val locateTarget = BaiduNetdiskVfsProvider.parseLocateDownloadResponse(
+            bodyJson = locateJson,
+            cookie = cookie,
+            fileName = "Frieren.S01E01.2160p.mkv"
+        )
+        assertNotNull(locateTarget)
+        assertEquals("https://d11.baidupcs.com/file/frieren.mkv?sign=ok", locateTarget!!.url)
+        assertEquals(cookie, locateTarget.headers["Cookie"])
+        assertEquals("pan.baidu.com", locateTarget.headers["User-Agent"])
+        assertEquals("https://pan.baidu.com/", locateTarget.headers["Referer"])
+
+        val bdsToken = BaiduNetdiskVfsProvider.parseBdsToken("""{"errno":0,"result":{"bdstoken":"tok_bds_888"}}""")
+        assertEquals("tok_bds_888", bdsToken)
+    }
+
+    @Test
+    fun `cookie auth detectors, WebView zoom JS helpers, WebDAV subpath encoding, and CloudRateLimiter work reliably`() {
+        val quarkDoubleUnderscore = mergeRawCookieStrings("__kps=123; __pus=tok_pus")
+        assertTrue(hasQuarkAuthCookie(quarkDoubleUnderscore))
+        assertFalse(hasQuarkFullSessionCookie(quarkDoubleUnderscore))
+
+        val quarkFull = mergeRawCookieStrings(quarkDoubleUnderscore, "__puus=live_puus")
+        assertTrue(hasQuarkAuthCookie(quarkFull))
+        assertTrue(hasQuarkFullSessionCookie(quarkFull))
+        assertTrue(hasQuarkAuthCookie("__kps=abc; __uid=9988"))
         assertFalse(hasQuarkAuthCookie("kps=123; other=456"))
+
+        assertTrue(hasBaiduAuthCookie("BDUSS=abc123; BAIDUID=zzz"))
+        assertFalse(hasBaiduFullSessionCookie("BDUSS=abc123"))
+        assertTrue(hasBaiduFullSessionCookie("BDUSS_BFESS=abc123; STOKEN=stk789"))
+        assertFalse(hasBaiduAuthCookie("BAIDUID=zzz; STOKEN=stk789"))
 
         val pan115Merged = mergeRawCookieStrings("UID=123_A1; CID=abc", "SEID=sec999")
         assertTrue(has115AuthCookie(pan115Merged))
         assertFalse(has115AuthCookie("UID=123_A1; CID=abc"))
+
+        val focusJs = buildFocusQrCardJs(SourceType.QUARK, autoOnly = true)
+        assertTrue(focusJs.contains("uop.quark.cn"))
+        assertTrue(buildSetZoomJs(150).contains("1.5"))
 
         val encodedWebDav = appendEncodedWebDavSubpath("https://webdav.123pan.cn/webdav", "/影视/4K 电影")
         val parsedUri = URI(encodedWebDav)
@@ -318,5 +509,79 @@ class CloudDriveProvidersTest {
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
             assertTrue("Expected rate limiter wait >= 55ms, actual=${elapsedMs}ms", elapsedMs >= 55L)
         }
+    }
+
+    @Test
+    fun `multi-folder cloud reuse preserves existing folders and builds independent additional mounts`() {
+        val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
+        val quarkMoviesCfg = SourceConfig(
+            authCookie = "__pus=tok1; __puus=tok2",
+            rootFolderId = "fid_movies_001",
+            basePath = "/影视/电影",
+            userAgent = "TestUA",
+            presetTag = "QUARK"
+        )
+        val quarkMoviesSource = MediaSourceEntity(
+            id = "src-quark-movies",
+            name = "夸克网盘 · 电影",
+            type = SourceType.QUARK.name,
+            configJson = json.encodeToString(quarkMoviesCfg)
+        )
+
+        val pan123Cfg = SourceConfig(
+            baseUrl = "https://webdav.123pan.cn/webdav/%E7%94%B5%E5%BD%B1",
+            basePath = "/电影",
+            username = "13800001111",
+            password = "app-password",
+            presetTag = "PAN123"
+        )
+        val pan123Source = MediaSourceEntity(
+            id = "src-123-movies",
+            name = "123云盘 · 电影",
+            type = SourceType.WEBDAV.name,
+            configJson = json.encodeToString(pan123Cfg)
+        )
+        val existingSources = listOf(quarkMoviesSource, pan123Source)
+
+        // 1. Re-entering Quark finds saved credentials & root browsing config
+        val reusableQuark = findReusableCloudConfig(existingSources, DirectCloudBrand.QUARK, json)
+        assertNotNull(reusableQuark)
+        assertEquals("__pus=tok1; __puus=tok2", reusableQuark!!.authCookie)
+        val browseRoot = buildCloudRootBrowsingConfig(reusableQuark, DirectCloudBrand.QUARK)
+        assertEquals("0", browseRoot.rootFolderId)
+        assertEquals("/", browseRoot.basePath)
+
+        // 2. Mounted folder tracker detects /影视/电影 without blocking /影视/动漫
+        val (mountedIds, mountedPaths) = extractMountedCloudFolderKeys(existingSources, DirectCloudBrand.QUARK, json)
+        assertTrue("fid_movies_001" in mountedIds)
+        assertTrue("/影视/电影" in mountedPaths)
+        assertFalse("/影视/动漫" in mountedPaths)
+
+        // 3. Adding a second Quark folder keeps credentials intact and targets only the new folder
+        val quarkAnimeCfg = buildAdditionalCloudFolderConfig(
+            savedCfg = reusableQuark,
+            brand = DirectCloudBrand.QUARK,
+            folderId = "fid_anime_002",
+            folderPath = "/影视/动漫"
+        )
+        assertEquals("__pus=tok1; __puus=tok2", quarkAnimeCfg.authCookie)
+        assertEquals("fid_anime_002", quarkAnimeCfg.rootFolderId)
+        assertEquals("/影视/动漫", quarkAnimeCfg.basePath)
+        assertEquals("夸克网盘 · 动漫", buildAdditionalFolderSourceName(DirectCloudBrand.QUARK, "/影视/动漫", "动漫"))
+
+        // 4. Concrete folder display formatting for 已添加 list
+        val (title, subtitle) = formatMountedCloudFolderDisplay(quarkMoviesSource, quarkMoviesCfg, DirectCloudBrand.QUARK)
+        assertEquals("电影", title)
+        assertEquals("路径：/影视/电影", subtitle)
+
+        // 5. WebDAV cloud preset (123云盘) also resets to drive root for browsing & appends new folder cleanly
+        val reusable123 = findReusableCloudConfig(existingSources, DirectCloudBrand.PAN123, json)
+        assertNotNull(reusable123)
+        val browse123Root = buildCloudRootBrowsingConfig(reusable123!!, DirectCloudBrand.PAN123)
+        assertEquals("https://webdav.123pan.cn/webdav", browse123Root.baseUrl)
+        val extra123 = buildAdditionalCloudFolderConfig(reusable123, DirectCloudBrand.PAN123, "/动漫", "/动漫")
+        assertEquals("/动漫", extra123.basePath)
+        assertTrue(extra123.baseUrl.startsWith("https://webdav.123pan.cn/webdav/"))
+        assertFalse(extra123.baseUrl.contains("%E7%94%B5%E5%BD%B1"))
     }
 }

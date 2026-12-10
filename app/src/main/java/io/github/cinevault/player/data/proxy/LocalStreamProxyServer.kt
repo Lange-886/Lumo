@@ -9,28 +9,32 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
  * Lightweight local loopback HTTP/1.1 Range proxy server (127.0.0.1).
- * Bridges SMB, Local SAF DocumentFile, or authenticated streams into standard
- * HTTP Range URLs with a bounded LRU chunk read-ahead cache so Media3, libmpv,
- * and external players can seek large 4K files smoothly.
+ * Bridges SMB, Local SAF DocumentFile, or cloud bounded-Range streams into standard
+ * HTTP Range URLs with a bounded LRU chunk cache and optional parallel read-ahead
+ * prefetching so Media3, libmpv, and external players stream 4K files smoothly.
  */
 class LocalStreamProxyServer(
     private val chunkSizeBytes: Int = 512 * 1024,
-    private val maxCacheBytes: Int = 32 * 1024 * 1024
+    private val maxCacheBytes: Int = 48 * 1024 * 1024
 ) {
     private data class RegisteredEntry(
         val token: String,
+        val chunkSizeBytes: Int,
+        val prefetchAhead: Int,
         val factory: () -> SeekableStream
     )
 
     private data class ChunkKey(val token: String, val chunkIndex: Long)
 
     private val entries = ConcurrentHashMap<String, RegisteredEntry>()
+    private val inFlight = ConcurrentHashMap<ChunkKey, CompletableFuture<ByteArray?>>()
     private val chunkCache = object : LinkedHashMap<ChunkKey, ByteArray>(64, 0.75f, true) {
         private var currentBytes = 0L
 
@@ -54,6 +58,7 @@ class LocalStreamProxyServer(
 
     private val cacheLock = Any()
     private val executor: ExecutorService = Executors.newCachedThreadPool()
+    private val prefetchExecutor: ExecutorService = Executors.newFixedThreadPool(4)
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -93,18 +98,29 @@ class LocalStreamProxyServer(
         runCatching { serverSocket?.close() }
         serverSocket = null
         entries.clear()
+        inFlight.clear()
         synchronized(cacheLock) { chunkCache.clear() }
     }
 
-    fun registerStream(streamFactory: () -> SeekableStream): String {
+    fun registerStream(
+        chunkSizeBytes: Int = this.chunkSizeBytes,
+        prefetchAhead: Int = 0,
+        streamFactory: () -> SeekableStream
+    ): String {
         val activePort = start()
         val token = UUID.randomUUID().toString().replace("-", "")
-        entries[token] = RegisteredEntry(token, streamFactory)
+        entries[token] = RegisteredEntry(
+            token = token,
+            chunkSizeBytes = chunkSizeBytes.coerceAtLeast(64 * 1024),
+            prefetchAhead = prefetchAhead.coerceIn(0, 4),
+            factory = streamFactory
+        )
         return "http://127.0.0.1:$activePort/stream/$token"
     }
 
     fun unregisterAll() {
         entries.clear()
+        inFlight.clear()
         synchronized(cacheLock) { chunkCache.clear() }
     }
 
@@ -209,13 +225,19 @@ class LocalStreamProxyServer(
 
                 var cursor = start
                 var remaining = contentLength
+                val effectiveChunkSize = entry.chunkSizeBytes
+                val shouldPrefetch = entry.prefetchAhead > 0 && contentLength > 256 * 1024L
                 while (remaining > 0L) {
-                    val chunkIndex = cursor / chunkSizeBytes
-                    val offsetInChunk = (cursor % chunkSizeBytes).toInt()
-                    val chunkData = loadChunk(token, chunkIndex, s) ?: break
+                    val chunkIndex = cursor / effectiveChunkSize
+                    val offsetInChunk = (cursor % effectiveChunkSize).toInt()
+                    if (shouldPrefetch) {
+                        schedulePrefetch(entry, chunkIndex, s)
+                    }
+                    val chunkData = loadChunk(entry, chunkIndex, s) ?: break
                     if (offsetInChunk >= chunkData.size) break
                     val toWrite = minOf(remaining, (chunkData.size - offsetInChunk).toLong()).toInt()
                     out.write(chunkData, offsetInChunk, toWrite)
+                    out.flush()
                     cursor += toWrite
                     remaining -= toWrite
                 }
@@ -224,14 +246,67 @@ class LocalStreamProxyServer(
         }
     }
 
-    private fun loadChunk(token: String, chunkIndex: Long, stream: SeekableStream): ByteArray? {
-        val key = ChunkKey(token, chunkIndex)
+    private fun schedulePrefetch(entry: RegisteredEntry, currentChunkIndex: Long, stream: SeekableStream) {
+        val totalSize = stream.size
+        if (totalSize <= 0L) return
+        val maxChunkIdx = (totalSize - 1L) / entry.chunkSizeBytes
+        for (ahead in 1..entry.prefetchAhead) {
+            val nextIdx = currentChunkIndex + ahead
+            if (nextIdx > maxChunkIdx) break
+            val key = ChunkKey(entry.token, nextIdx)
+            val cached = synchronized(cacheLock) { chunkCache.containsKey(key) }
+            if (cached || inFlight.containsKey(key)) continue
+            val future = CompletableFuture<ByteArray?>()
+            if (inFlight.putIfAbsent(key, future) == null) {
+                prefetchExecutor.execute {
+                    try {
+                        val bytes = fetchChunkFromStream(entry, nextIdx, stream)
+                        if (bytes != null) {
+                            synchronized(cacheLock) { chunkCache[key] = bytes }
+                        }
+                        future.complete(bytes)
+                    } catch (_: Throwable) {
+                        future.complete(null)
+                    } finally {
+                        inFlight.remove(key, future)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadChunk(entry: RegisteredEntry, chunkIndex: Long, stream: SeekableStream): ByteArray? {
+        val key = ChunkKey(entry.token, chunkIndex)
         synchronized(cacheLock) {
             chunkCache[key]?.let { return it }
         }
-        val chunkStart = chunkIndex * chunkSizeBytes
+        inFlight[key]?.let { pending ->
+            return runCatching { pending.get() }.getOrNull()
+        }
+        val future = CompletableFuture<ByteArray?>()
+        val existing = inFlight.putIfAbsent(key, future)
+        if (existing != null) {
+            return runCatching { existing.get() }.getOrNull()
+        }
+        return try {
+            val exact = fetchChunkFromStream(entry, chunkIndex, stream)
+            if (exact != null) {
+                synchronized(cacheLock) { chunkCache[key] = exact }
+            }
+            future.complete(exact)
+            exact
+        } catch (ex: Throwable) {
+            future.complete(null)
+            throw ex
+        } finally {
+            inFlight.remove(key, future)
+        }
+    }
+
+    private fun fetchChunkFromStream(entry: RegisteredEntry, chunkIndex: Long, stream: SeekableStream): ByteArray? {
+        val chunkStart = chunkIndex * entry.chunkSizeBytes.toLong()
         if (chunkStart >= stream.size) return null
-        val expectedLen = minOf(chunkSizeBytes.toLong(), stream.size - chunkStart).toInt()
+        val expectedLen = minOf(entry.chunkSizeBytes.toLong(), stream.size - chunkStart).toInt()
         val buf = ByteArray(expectedLen)
         var filled = 0
         while (filled < expectedLen) {
@@ -240,11 +315,7 @@ class LocalStreamProxyServer(
             filled += read
         }
         if (filled <= 0) return null
-        val exact = if (filled == expectedLen) buf else buf.copyOf(filled)
-        synchronized(cacheLock) {
-            chunkCache[key] = exact
-        }
-        return exact
+        return if (filled == expectedLen) buf else buf.copyOf(filled)
     }
 
     private fun writeSimpleStatus(out: BufferedOutputStream, code: Int, message: String) {

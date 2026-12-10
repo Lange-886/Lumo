@@ -28,6 +28,7 @@ class VfsRegistry(
         return when (type) {
             SourceType.LOCAL_SAF, SourceType.LOCAL_FILES, SourceType.LOCAL_MEDIASTORE -> LocalVfsProvider(context, type, cfg)
             SourceType.QUARK -> QuarkCloudVfsProvider(cfg, httpClient)
+            SourceType.BAIDU -> BaiduNetdiskVfsProvider(cfg, httpClient)
             SourceType.PAN115 -> Pan115VfsProvider(cfg, httpClient)
             SourceType.ALIYUN -> AliyunDriveVfsProvider(cfg, httpClient)
             SourceType.SMB -> SmbVfsProvider(cfg)
@@ -86,7 +87,40 @@ class VfsRegistry(
 
         val type = sourceType ?: SourceType.fromString(source.type)
         return when (type) {
-            SourceType.QUARK, SourceType.PAN115, SourceType.ALIYUN -> {
+            SourceType.QUARK -> {
+                val direct = provider.resolveDirectTarget(file.remotePath, file.fileName)
+                    ?: throw IOException("无法获取${type.label}播放直链，请检查网络连接或在「来源」中重新登录账号")
+                val isHls = direct.url.contains(".m3u8", ignoreCase = true) ||
+                    direct.mimeType.equals("application/x-mpegURL", ignoreCase = true)
+                // Quark CDN hard-throttles open-ended `Range: bytes=X-` requests (from ExoPlayer/libmpv)
+                // to ~95 KB/s, while bounded `Range: bytes=X-Y` chunks run at 3-14 MB/s.
+                // Bridge non-HLS Quark streams through our bounded-Range prefetch loopback proxy.
+                val proxiedTarget = if (!isHls) {
+                    val safeKnownSize = if (direct.url.contains("video-play-", ignoreCase = true)) 0L else file.fileSize
+                    val seekable = QuarkCloudVfsProvider.openHttpRangeSeekable(
+                        httpClient = httpClient,
+                        target = direct,
+                        knownSize = safeKnownSize
+                    )
+                    if (seekable != null) {
+                        val proxyUrl = proxyServer.registerStream(
+                            chunkSizeBytes = 2 * 1024 * 1024,
+                            prefetchAhead = 3
+                        ) { seekable }
+                        direct.copy(url = proxyUrl, headers = emptyMap())
+                    } else {
+                        direct
+                    }
+                } else {
+                    direct
+                }
+                proxiedTarget.copy(
+                    title = file.episodeTitle?.takeIf { it.isNotBlank() } ?: proxiedTarget.title.ifBlank { file.fileName },
+                    subtitles = externalSubs
+                )
+            }
+
+            SourceType.BAIDU, SourceType.PAN115, SourceType.ALIYUN -> {
                 val direct = provider.resolveDirectTarget(file.remotePath, file.fileName)
                     ?: throw IOException("无法获取${type.label}播放直链，请检查网络连接或在「来源」中重新登录账号")
                 direct.copy(
@@ -149,7 +183,7 @@ class VfsRegistry(
                     }
                 } ?: return@mapNotNull null
 
-                SourceType.QUARK, SourceType.PAN115, SourceType.ALIYUN ->
+                SourceType.QUARK, SourceType.BAIDU, SourceType.PAN115, SourceType.ALIYUN ->
                     provider?.resolveDirectTarget(subPath, name)?.url ?: subPath
                 SourceType.WEBDAV -> provider?.resolveDirectTarget(subPath, name)?.url ?: subPath
                 SourceType.LOCAL_SAF, SourceType.LOCAL_FILES, SourceType.LOCAL_MEDIASTORE ->

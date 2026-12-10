@@ -16,6 +16,8 @@ import io.github.cinevault.player.data.vfs.PlayableTarget
 import io.github.cinevault.player.data.vfs.SeekableStream
 import java.io.FileInputStream
 import java.nio.ByteBuffer
+import kotlin.math.ln
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -56,6 +58,12 @@ class MpvPlayerEngine(
     private var sawStartFileSinceLoad = false
     private var sawFileLoadedSinceLoad = false
     private var statsJob: Job? = null
+    private var currentAspectMode: AspectMode = AspectMode.FIT
+    private var currentVideoScale: Float = 1.0f
+    private var currentSubtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig()
+
+    @Volatile
+    var isExternalDisplaySurface: Boolean = false
 
     override fun attachSurface(surfaceView: SurfaceView) {
         detachSurface()
@@ -268,11 +276,17 @@ class MpvPlayerEngine(
                 instance.setOptionString("start", "0")
             }
 
-            applySubtitleStyleInternal(instance, settings.subtitleStyle)
+            val activeSubStyle = settings.effectiveSubtitleStyle(isExternalDisplaySurface)
+            currentSubtitleStyle = activeSubStyle
+            applySubtitleStyleInternal(instance, activeSubStyle)
             val initialSpeed = (if (settings.rememberPlaybackSpeed) settings.lastPlaybackSpeed else settings.defaultPlaybackSpeed)
                 .coerceIn(0.25f, 4.0f)
             instance.setPropertyDouble("speed", initialSpeed.toDouble())
-            val initialAspect = AspectMode.fromString(settings.defaultAspectMode)
+            val initialAspect = settings.effectiveAspectMode(isExternalDisplaySurface)
+            val initialScale = settings.effectiveVideoScale(isExternalDisplaySurface)
+            currentAspectMode = initialAspect
+            currentVideoScale = initialScale
+            applyVideoGeometryInternal(instance, initialAspect, initialScale)
             instance.setPropertyString("vo", "gpu")
             instance.setPropertyString("vid", "auto")
 
@@ -285,6 +299,7 @@ class MpvPlayerEngine(
                     errorMessage = null,
                     speed = initialSpeed,
                     aspectMode = initialAspect,
+                    videoScale = initialScale,
                     positionMs = startPositionMs.coerceAtLeast(0L)
                 )
             }
@@ -529,38 +544,61 @@ class MpvPlayerEngine(
     }
 
     override fun setAspectMode(mode: AspectMode) {
+        currentAspectMode = mode
         val instance = mpv
         if (instance != null && initialized) {
-            runCatching {
-                when (mode) {
-                    AspectMode.FIT, AspectMode.ORIGINAL -> {
-                        instance.setPropertyString("video-aspect-override", "-1")
-                        instance.setPropertyDouble("panscan", 0.0)
-                    }
-                    AspectMode.FILL -> {
-                        instance.setPropertyString("video-aspect-override", "-1")
-                        instance.setPropertyDouble("panscan", 1.0)
-                    }
-                    AspectMode.ZOOM -> {
-                        instance.setPropertyString("video-aspect-override", "-1")
-                        instance.setPropertyDouble("panscan", 0.5)
-                    }
-                    AspectMode.RATIO_16_9 -> {
-                        instance.setPropertyDouble("panscan", 0.0)
-                        instance.setPropertyString("video-aspect-override", "16:9")
-                    }
-                    AspectMode.RATIO_4_3 -> {
-                        instance.setPropertyDouble("panscan", 0.0)
-                        instance.setPropertyString("video-aspect-override", "4:3")
-                    }
-                    AspectMode.RATIO_21_9 -> {
-                        instance.setPropertyDouble("panscan", 0.0)
-                        instance.setPropertyString("video-aspect-override", "21:9")
-                    }
+            applyVideoGeometryInternal(instance, currentAspectMode, currentVideoScale)
+        }
+        _state.update { it.copy(aspectMode = mode) }
+    }
+
+    override fun setVideoScale(scale: Float) {
+        val clamped = scale.coerceIn(0.50f, 1.50f)
+        currentVideoScale = clamped
+        val instance = mpv
+        if (instance != null && initialized) {
+            applyVideoGeometryInternal(instance, currentAspectMode, currentVideoScale)
+        }
+        _state.update { it.copy(videoScale = clamped) }
+    }
+
+    private fun applyVideoGeometryInternal(instance: MPVLib, mode: AspectMode, scale: Float) {
+        runCatching {
+            val zoom = computeMpvVideoZoom(mode, scale)
+            instance.setPropertyDouble("video-zoom", zoom)
+            when (mode) {
+                AspectMode.FIT, AspectMode.ORIGINAL -> {
+                    instance.setPropertyString("keepaspect", "yes")
+                    instance.setPropertyString("video-aspect-override", "-1")
+                    instance.setPropertyDouble("panscan", 0.0)
+                }
+                AspectMode.FILL -> {
+                    instance.setPropertyString("keepaspect", "no")
+                    instance.setPropertyString("video-aspect-override", "-1")
+                    instance.setPropertyDouble("panscan", 0.0)
+                }
+                AspectMode.ZOOM -> {
+                    instance.setPropertyString("keepaspect", "yes")
+                    instance.setPropertyString("video-aspect-override", "-1")
+                    instance.setPropertyDouble("panscan", 1.0)
+                }
+                AspectMode.RATIO_16_9 -> {
+                    instance.setPropertyString("keepaspect", "yes")
+                    instance.setPropertyDouble("panscan", 0.0)
+                    instance.setPropertyString("video-aspect-override", "16:9")
+                }
+                AspectMode.RATIO_4_3 -> {
+                    instance.setPropertyString("keepaspect", "yes")
+                    instance.setPropertyDouble("panscan", 0.0)
+                    instance.setPropertyString("video-aspect-override", "4:3")
+                }
+                AspectMode.RATIO_21_9 -> {
+                    instance.setPropertyString("keepaspect", "yes")
+                    instance.setPropertyDouble("panscan", 0.0)
+                    instance.setPropertyString("video-aspect-override", "21:9")
                 }
             }
         }
-        _state.update { it.copy(aspectMode = mode) }
     }
 
     override fun selectAudioTrack(trackId: String) {
@@ -596,6 +634,7 @@ class MpvPlayerEngine(
     }
 
     override fun setSubtitleStyle(style: SubtitleStyleConfig) {
+        currentSubtitleStyle = style
         val instance = mpv ?: return
         if (!initialized) return
         applySubtitleStyleInternal(instance, style)
@@ -603,12 +642,11 @@ class MpvPlayerEngine(
 
     private fun applySubtitleStyleInternal(instance: MPVLib, style: SubtitleStyleConfig) {
         runCatching {
-            val scale = (style.fontSizeSp / 20f).coerceIn(0.5f, 2.5f).toDouble()
-            val posFrac = (style.bottomPaddingDp / 200f).coerceIn(0f, 1f)
+            val scale = computeMpvSubScale(style.fontSizeSp)
+            val pos = computeMpvSubPos(style.bottomPaddingDp)
             // Enable rendering subtitles into top/bottom letterbox black margins outside the video frame!
             instance.setPropertyBoolean("sub-use-margins", true)
             instance.setPropertyBoolean("sub-ass-force-margins", true)
-            val pos = ((1f - posFrac) * 100f).toInt().coerceIn(0, 100)
             instance.setPropertyDouble("sub-scale", scale)
             instance.setPropertyInt("sub-pos", pos)
             instance.setPropertyString("sub-codepage", style.encoding.ifBlank { "auto" })
@@ -690,6 +728,20 @@ class MpvPlayerEngine(
         initialized = false
         scope.cancel()
     }
+}
+
+internal fun computeMpvVideoZoom(mode: AspectMode, videoScale: Float): Double {
+    val baseZoom = if (mode == AspectMode.ORIGINAL) -0.12 else 0.0
+    val userZoom = ln(videoScale.coerceIn(0.50f, 1.50f).toDouble()) / ln(2.0)
+    return baseZoom + userZoom
+}
+
+internal fun computeMpvSubScale(fontSizeSp: Float): Double =
+    (fontSizeSp.coerceIn(8f, 72f) / 20f).coerceIn(0.35f, 4.5f).toDouble()
+
+internal fun computeMpvSubPos(bottomPaddingDp: Float): Int {
+    val posFrac = (bottomPaddingDp / 200f).coerceIn(0f, 1f)
+    return ((1f - posFrac) * 100f).roundToInt().coerceIn(0, 100)
 }
 
 internal fun formatMpvHeaderFields(headers: Map<String, String>): String {

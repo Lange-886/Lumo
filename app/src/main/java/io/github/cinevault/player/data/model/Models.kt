@@ -7,6 +7,7 @@ enum class SourceType(val label: String, val shortLabel: String) {
     LOCAL_FILES("本地视频文件", "本地文件"),
     LOCAL_MEDIASTORE("本机视频库", "本机视频"),
     QUARK("夸克网盘", "夸克"),
+    BAIDU("百度网盘", "百度"),
     PAN115("115网盘", "115"),
     ALIYUN("阿里云盘", "阿里云盘"),
     SMB("SMB", "SMB"),
@@ -19,7 +20,7 @@ enum class SourceType(val label: String, val shortLabel: String) {
         get() = this == EMBY || this == JELLYFIN
 
     val isCloudDrive: Boolean
-        get() = this == QUARK || this == PAN115 || this == ALIYUN
+        get() = this == QUARK || this == BAIDU || this == PAN115 || this == ALIYUN
 
     companion object {
         fun fromString(value: String): SourceType =
@@ -203,6 +204,29 @@ data class SubtitleStyleConfig(
     val encoding: String = "auto"
 )
 
+enum class HomeSectionId(val label: String) {
+    CONTINUE_WATCHING("继续观看"),
+    MOVIES("电影"),
+    SERIES("电视剧"),
+    ANIME("动漫"),
+    WATCHED("已观看"),
+    UNWATCHED("未观看"),
+    OTHER("其他");
+
+    companion object {
+        val DEFAULT_ORDER: List<String> = entries.map { it.name }
+
+        fun fromString(value: String): HomeSectionId? =
+            entries.firstOrNull { it.name == value }
+
+        fun normalizeOrder(raw: List<String>): List<HomeSectionId> {
+            val valid = raw.mapNotNull { fromString(it) }.distinct()
+            val missing = entries.filter { it !in valid }
+            return valid + missing
+        }
+    }
+}
+
 @Serializable
 data class AppSettings(
     val enginePreference: String = EnginePreference.AUTO.name,
@@ -242,6 +266,7 @@ data class AppSettings(
     val metadataLanguage: String = "zh-CN",
     val preferLocalNfo: Boolean = true,
     val autoFetchOnlinePosters: Boolean = true,
+    val autoFetchTmdbEpisodeStills: Boolean = true,
     val subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),
     val webDavSyncUrl: String = "",
     val webDavSyncUser: String = "",
@@ -254,7 +279,17 @@ data class AppSettings(
     val ignoredUpdateVersionCode: Int = 0,
     val lastUpdateCheckMs: Long = 0L,
     val preventHdrMaxBrightness: Boolean = true,
-    val autoExternalDisplayOutput: Boolean = true
+    val autoExternalDisplayOutput: Boolean = true,
+    val videoScale: Float = 1.0f,
+    val externalAspectMode: String = AspectMode.FIT.name,
+    val externalVideoScale: Float = 1.0f,
+    val externalSubtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(
+        fontSizeSp = 26f,
+        bottomPaddingDp = 16f
+    ),
+    val homeSectionOrder: List<String> = HomeSectionId.DEFAULT_ORDER,
+    val hiddenHomeSections: List<String> = emptyList(),
+    val homeSortMode: String = "RECENT_ADDED"
 ) {
     val effectiveHardwareDecoding: Boolean
         get() = when (HardwareAccelMode.fromString(hardwareAccelMode)) {
@@ -267,6 +302,115 @@ data class AppSettings(
 
     val effectiveNetworkBufferSec: Int
         get() = if (networkBufferSec > 0) networkBufferSec else 15
+
+    val hasCustomTmdbMirror: Boolean
+        get() {
+            val base = tmdbApiBaseUrl.trim().lowercase()
+            return (base.startsWith("https://") || base.startsWith("http://")) &&
+                !base.contains("api.themoviedb.org")
+        }
+
+    val hasTmdbAccess: Boolean
+        get() = tmdbApiKey.trim().isNotEmpty() || hasCustomTmdbMirror
+
+    fun effectiveAspectMode(isExternalOutput: Boolean): AspectMode =
+        AspectMode.fromString(if (isExternalOutput) externalAspectMode else defaultAspectMode)
+
+    fun effectiveVideoScale(isExternalOutput: Boolean): Float =
+        (if (isExternalOutput) externalVideoScale else videoScale).coerceIn(0.50f, 1.50f)
+
+    fun effectiveSubtitleStyle(isExternalOutput: Boolean): SubtitleStyleConfig =
+        if (isExternalOutput) externalSubtitleStyle else subtitleStyle
+
+    fun withDisplayProfile(
+        isExternalOutput: Boolean,
+        aspectMode: AspectMode? = null,
+        videoScale: Float? = null,
+        subtitleStyle: SubtitleStyleConfig? = null
+    ): AppSettings = if (isExternalOutput) {
+        copy(
+            externalAspectMode = aspectMode?.name ?: externalAspectMode,
+            externalVideoScale = videoScale?.coerceIn(0.50f, 1.50f) ?: externalVideoScale,
+            externalSubtitleStyle = subtitleStyle ?: externalSubtitleStyle
+        )
+    } else {
+        copy(
+            defaultAspectMode = aspectMode?.name ?: defaultAspectMode,
+            videoScale = videoScale?.coerceIn(0.50f, 1.50f) ?: this.videoScale,
+            subtitleStyle = subtitleStyle ?: this.subtitleStyle
+        )
+    }
+
+    fun resolvedHomeSections(): List<HomeSectionId> =
+        HomeSectionId.normalizeOrder(homeSectionOrder)
+
+    fun isHomeSectionVisible(section: HomeSectionId): Boolean =
+        section.name !in hiddenHomeSections
+
+    fun withHomeSectionVisibility(section: HomeSectionId, visible: Boolean): AppSettings {
+        val allOrdered = resolvedHomeSections()
+        val currentVisible = allOrdered.filter { isHomeSectionVisible(it) }
+        val currentHidden = allOrdered.filterNot { isHomeSectionVisible(it) }
+        return if (visible) {
+            val nextVisible = if (section in currentVisible) currentVisible else currentVisible + section
+            val nextHidden = currentHidden.filter { it != section }
+            copy(
+                homeSectionOrder = (nextVisible + nextHidden).map { it.name },
+                hiddenHomeSections = nextHidden.map { it.name }
+            )
+        } else {
+            val nextVisible = currentVisible.filter { it != section }
+            val nextHidden = if (section in currentHidden) currentHidden else currentHidden + section
+            copy(
+                homeSectionOrder = (nextVisible + nextHidden).map { it.name },
+                hiddenHomeSections = nextHidden.map { it.name }
+            )
+        }
+    }
+
+    fun withVisibleHomeSectionsOrder(visibleOrdered: List<HomeSectionId>): AppSettings {
+        val visibleUnique = visibleOrdered.distinct()
+        val visibleSet = visibleUnique.toSet()
+        val remainingHidden = resolvedHomeSections().filter { it !in visibleSet }
+        return copy(
+            homeSectionOrder = (visibleUnique + remainingHidden).map { it.name },
+            hiddenHomeSections = remainingHidden.map { it.name }
+        )
+    }
+
+    fun withHomeConfig(
+        visibleOrdered: List<HomeSectionId>,
+        hiddenOrdered: List<HomeSectionId>,
+        sortModeName: String
+    ): AppSettings {
+        val visibleUnique = visibleOrdered.distinct()
+        val visibleSet = visibleUnique.toSet()
+        val hiddenUnique = hiddenOrdered.distinct().filter { it !in visibleSet }
+        val covered = visibleSet + hiddenUnique.toSet()
+        val missing = HomeSectionId.entries.filter { it !in covered }
+        val finalHidden = hiddenUnique + missing
+        return copy(
+            homeSectionOrder = (visibleUnique + finalHidden).map { it.name },
+            hiddenHomeSections = finalHidden.map { it.name },
+            homeSortMode = sortModeName
+        )
+    }
+
+    fun withMovedHomeSection(section: HomeSectionId, delta: Int): AppSettings {
+        val current = resolvedHomeSections().toMutableList()
+        val idx = current.indexOf(section)
+        if (idx < 0) return this
+        val target = (idx + delta).coerceIn(0, current.lastIndex)
+        if (target == idx) return this
+        current.removeAt(idx)
+        current.add(target, section)
+        return copy(homeSectionOrder = current.map { it.name })
+    }
+
+    fun withResetHomeSections(): AppSettings = copy(
+        homeSectionOrder = HomeSectionId.DEFAULT_ORDER,
+        hiddenHomeSections = emptyList()
+    )
 }
 
 data class ContinueWatchingItem(

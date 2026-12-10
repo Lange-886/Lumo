@@ -25,13 +25,13 @@
 
 ---
 
-## Capturas de pantalla (v2.5.3 en dispositivo real)
+## Capturas de pantalla (v2.5.16 en dispositivo real)
 
-| Tema Oscuro · Muro de 4 categorías | Tema Claro · Muro de 4 categorías | Vista inmersiva · Múltiples versiones | Fuentes · Nube, USB OTG y NAS |
+| Tema Oscuro · Carrusel Ambiental | Tema Claro · Brillo Pastel Dinámico | Vista inmersiva · Múltiples versiones | Fuentes · Nube, USB OTG y NAS |
 | :---: | :---: | :---: | :---: |
 | <img src="../../docs/screenshots/phone-home-dark.png" width="200" alt="Lumo Inicio Oscuro" /> | <img src="../../docs/screenshots/phone-home-light.png" width="200" alt="Lumo Inicio Claro" /> | <img src="../../docs/screenshots/phone-detail-dark.png" width="200" alt="Lumo Detalle" /> | <img src="../../docs/screenshots/phone-sources-light.png" width="200" alt="Lumo Fuentes" /> |
 
-| Tableta Horizontal · Biblioteca Oscura | Tableta Horizontal · Ajustes y vista previa en vivo |
+| Tableta Horizontal · Estanterías Oscuras | Tableta Horizontal · Ajustes y vista previa en vivo |
 | :---: | :---: |
 | <img src="../../docs/screenshots/tablet-home-dark.png" width="420" alt="Lumo Tableta Biblioteca" /> | <img src="../../docs/screenshots/tablet-settings-light.png" width="420" alt="Lumo Tableta Ajustes" /> |
 
@@ -43,10 +43,10 @@
 
 ## Características principales
 
-- **Doble motor intercambiable en caliente (Media3 + libmpv)**: decodificación por hardware, HDR / Dolby Vision passthrough, Picture-in-Picture (PiP), subtítulos avanzados ASS/SSA con `libass` y fuentes integradas MKV, decodificación de audio Jellyfin FFmpeg (AC3 / EAC3 / DTS / TrueHD / FLAC) y controles de color GPU + mapeo de tonos HDR con `libmpv`.
-- **Salida dedicada para pantallas externas / gafas AR (USB-C DP / HDMI)**: salida nativa mediante Android `Presentation` con subtítulos sincronizados y modo de control remoto OLED con pantalla negra de ahorro de energía.
-- **Biblioteca inteligente en 4 categorías (`Películas · Series · Anime · Otros`)**: fusión automática de múltiples calidades para una misma película, inspector de pistas de vídeo/audio/subtítulos en tiempo real y scraping con `.nfo` local prioritario + TMDB BYOK.
-- **Protocolos abiertos y respaldo sin servidor**: SAF / USB OTG, SMB 2/3, WebDAV, Emby / Jellyfin, `.strm`, copia de seguridad local en JSON y sincronización bidireccional de progreso vía WebDAV.
+- **Doble motor intercambiable en caliente (Media3 + libmpv)**: decodificación por hardware, HDR / Dolby Vision passthrough, Picture-in-Picture (PiP), subtítulos avanzados ASS/SSA con `libass` y fuentes integradas MKV, audio Jellyfin FFmpeg (AC3 / EAC3 / DTS / TrueHD / FLAC), barra de búfer de red dedicada y controles de color GPU + mapeo de tonos HDR con `libmpv`.
+- **Perfiles duales para pantalla externa / gafas AR (USB-C DP / HDMI)**: salida nativa con subtítulos sincronizados y control remoto OLED de ahorro de energía, guardando perfiles independientes para teléfono/espejo y pantalla externa (**escala continua de 50 %–150 %**, 7 relaciones de aspecto, subtítulos de **8–72 sp** y posición vertical **0 %–100 %**).
+- **Inicio ambiental inmersivo, escaneo concurrente 10× y bóveda permanente de pósteres**: carrusel a pantalla completa con color ambiental dinámico, estanterías horizontales reordenables mediante arrastrar y soltar, **Bóveda Permanente de Pósteres** (reutilización instantánea sin volver a descargar), proxy personalizado de TMDB con fotogramas 16:9 de episodios y **renombrado no destructivo + emparejamiento exacto de temporada/episodio** sin modificar archivos originales.
+- **Protocolos abiertos, aceleración en la nube y respaldo sin servidor**: SAF / USB OTG, SMB 2/3, WebDAV, Emby / Jellyfin, `.strm`, montaje multicarpeta en nubes personales con proxy local de precarga por bloques, copia de seguridad local en JSON y sincronización bidireccional vía WebDAV.
 - **Actualizador integrado con verificación criptográfica y soporte para Obtainium**: verifica localmente **SHA-256 y certificado oficial de firma** antes de instalar, preservando al 100 % la biblioteca y el progreso al actualizar.
 
 ---

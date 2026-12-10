@@ -44,7 +44,7 @@ class VideoFrameThumbnailer(
 
     fun getCachedFrameUri(fileId: String): String? {
         memoryUriCache[fileId]?.let { return it }
-        val target = File(thumbDir, "frame_${sha1Short(fileId)}.jpg")
+        val target = File(thumbDir, "frame_v2_${sha1Short(fileId)}.jpg")
         if (target.exists() && target.length() > 512L) {
             val uriStr = Uri.fromFile(target).toString()
             memoryUriCache[fileId] = uriStr
@@ -57,11 +57,11 @@ class VideoFrameThumbnailer(
         file: MediaFileEntity,
         preferEmbeddedCover: Boolean = false
     ): String? = withContext(Dispatchers.IO) {
-        val cacheKey = if (preferEmbeddedCover) "cover_${file.id}" else file.id
+        val cacheKey = if (preferEmbeddedCover) "cover_v2_${file.id}" else file.id
         memoryUriCache[cacheKey]?.let { return@withContext it }
         if (cacheKey in sessionFailedKeys) return@withContext null
 
-        val prefix = if (preferEmbeddedCover) "cover_" else "frame_"
+        val prefix = if (preferEmbeddedCover) "cover_v2_" else "frame_v2_"
         val outFile = File(thumbDir, "${prefix}${sha1Short(file.id)}.jpg")
         if (outFile.exists() && outFile.length() > 512L) {
             val uriStr = Uri.fromFile(outFile).toString()
@@ -70,7 +70,7 @@ class VideoFrameThumbnailer(
         }
 
         // Also check if standard frame file already exists when embedded cover wasn't requested
-        val fallbackFrameFile = File(thumbDir, "frame_${sha1Short(file.id)}.jpg")
+        val fallbackFrameFile = File(thumbDir, "frame_v2_${sha1Short(file.id)}.jpg")
         if (!preferEmbeddedCover && fallbackFrameFile.exists() && fallbackFrameFile.length() > 512L) {
             val uriStr = Uri.fromFile(fallbackFrameFile).toString()
             memoryUriCache[cacheKey] = uriStr
@@ -88,7 +88,7 @@ class VideoFrameThumbnailer(
             val extracted = extractInternal(file, outFile, preferEmbeddedCover)
             if (extracted != null) {
                 memoryUriCache[cacheKey] = extracted
-                if (!preferEmbeddedCover && file.stillUrl.isNullOrBlank()) {
+                if (!preferEmbeddedCover && sanitizeStillUrl(file.stillUrl).isNullOrBlank()) {
                     runCatching { db.mediaFileDao().updateStillUrl(file.id, extracted) }
                 }
             } else {
@@ -138,7 +138,7 @@ class VideoFrameThumbnailer(
                 }
             }
 
-            // 2. Smart non-black keyframe capture (12% -> 28% -> 48% of video duration)
+            // 2. Smart non-black keyframe capture across 5 positions; NEVER persist a pure-black or flat blank frame
             val candidateTimestampsUs = buildCandidateTimestampsUs(durationMs)
             var chosenBitmap: Bitmap? = null
             for (tsUs in candidateTimestampsUs) {
@@ -147,11 +147,7 @@ class VideoFrameThumbnailer(
                     chosenBitmap = frame
                     break
                 }
-                if (chosenBitmap == null) {
-                    chosenBitmap = frame
-                } else {
-                    frame.recycle()
-                }
+                frame.recycle()
             }
 
             if (chosenBitmap != null) {
@@ -210,14 +206,22 @@ class VideoFrameThumbnailer(
         height: Int
     ): Bitmap? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            runCatching {
+            val hwScaled = runCatching {
                 retriever.getScaledFrameAtTime(
                     timeUs,
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                     width,
                     height
                 )
-            }.getOrNull()?.let { return it }
+            }.getOrNull()
+            if (hwScaled != null) {
+                if (!isNearlyBlackOrBlank(hwScaled)) {
+                    return hwScaled
+                }
+                // Some Qualcomm/10-bit HEVC decoders return black frames for getScaledFrameAtTime;
+                // recycle and fall back to full-frame decode + software scaling below.
+                hwScaled.recycle()
+            }
         }
         val full = runCatching {
             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
@@ -234,6 +238,10 @@ class VideoFrameThumbnailer(
         if (!pathOrUri.startsWith("content://") || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         return runCatching {
             val bmp = context.contentResolver.loadThumbnail(Uri.parse(pathOrUri), Size(TARGET_WIDTH, TARGET_HEIGHT), null)
+            if (isNearlyBlackOrBlank(bmp)) {
+                bmp.recycle()
+                return@runCatching null
+            }
             val saved = saveBitmapAtomically(bmp, outFile)
             bmp.recycle()
             if (saved) Uri.fromFile(outFile).toString() else null
@@ -242,23 +250,25 @@ class VideoFrameThumbnailer(
 
     private fun buildCandidateTimestampsUs(durationMs: Long): List<Long> {
         if (durationMs <= 0L) {
-            return listOf(15_000_000L, 45_000_000L, 3_000_000L)
+            return listOf(45_000_000L, 120_000_000L, 15_000_000L, 240_000_000L, 5_000_000L)
         }
         if (durationMs < 30_000L) {
-            return listOf((durationMs * 250L), (durationMs * 550L))
+            return listOf((durationMs * 250L), (durationMs * 550L), (durationMs * 800L))
         }
-        val t1Ms = (durationMs * 0.12).toLong().coerceIn(12_000L, 180_000L)
-        val t2Ms = (durationMs * 0.28).toLong().coerceIn(25_000L, durationMs - 2_000L)
-        val t3Ms = (durationMs * 0.48).toLong().coerceIn(30_000L, durationMs - 2_000L)
-        return listOf(t1Ms * 1000L, t2Ms * 1000L, t3Ms * 1000L).distinct()
+        val maxMs = (durationMs - 2_000L).coerceAtLeast(1_000L)
+        val t1Ms = (durationMs * 0.14).toLong().coerceIn(12_000L, maxMs)
+        val t2Ms = (durationMs * 0.30).toLong().coerceIn(25_000L, maxMs)
+        val t3Ms = (durationMs * 0.50).toLong().coerceIn(30_000L, maxMs)
+        val t4Ms = (durationMs * 0.68).toLong().coerceIn(35_000L, maxMs)
+        val t5Ms = (durationMs * 0.06).toLong().coerceIn(4_000L, maxMs)
+        return listOf(t1Ms * 1000L, t2Ms * 1000L, t3Ms * 1000L, t4Ms * 1000L, t5Ms * 1000L).distinct()
     }
 
     private fun isNearlyBlackOrBlank(bitmap: Bitmap): Boolean {
         val w = bitmap.width
         val h = bitmap.height
         if (w < 8 || h < 8) return true
-        var totalLuma = 0.0
-        var samples = 0
+        val samples = ArrayList<Double>(24)
         for (gx in 1..6) {
             for (gy in 1..4) {
                 val px = (w * gx) / 7
@@ -267,12 +277,10 @@ class VideoFrameThumbnailer(
                 val r = (c shr 16) and 0xFF
                 val g = (c shr 8) and 0xFF
                 val b = c and 0xFF
-                totalLuma += 0.299 * r + 0.587 * g + 0.114 * b
-                samples++
+                samples += (0.299 * r + 0.587 * g + 0.114 * b)
             }
         }
-        val avgLuma = totalLuma / samples.coerceAtLeast(1)
-        return avgLuma < 18.0
+        return isLumaSampleGridBlackOrFlat(samples)
     }
 
     private fun saveBitmapAtomically(bitmap: Bitmap, outFile: File): Boolean = runCatching {
@@ -299,4 +307,38 @@ class VideoFrameThumbnailer(
         private const val TARGET_WIDTH = 640
         private const val TARGET_HEIGHT = 360
     }
+}
+
+/**
+ * Rejects legacy unverified `video_thumbs/frame_*` cache entries that may have saved
+ * pure-black frames from 10-bit HEVC MKV decoders, while keeping `frame_v2_*` and remote stills.
+ */
+fun sanitizeStillUrl(url: String?): String? {
+    val trimmed = url?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    if (trimmed.contains("/video_thumbs/frame_") && !trimmed.contains("/video_thumbs/frame_v2_")) {
+        return null
+    }
+    if (trimmed.contains("/video_thumbs/cover_") && !trimmed.contains("/video_thumbs/cover_v2_")) {
+        return null
+    }
+    return trimmed
+}
+
+/**
+ * Returns true when sampled luminance values indicate a pure-black, near-black,
+ * or flat single-color blank fade frame that should NOT be saved as a thumbnail.
+ */
+fun isLumaSampleGridBlackOrFlat(lumaSamples: List<Double>): Boolean {
+    if (lumaSamples.isEmpty()) return true
+    var minLuma = Double.MAX_VALUE
+    var maxLuma = Double.MIN_VALUE
+    var sum = 0.0
+    for (v in lumaSamples) {
+        sum += v
+        if (v < minLuma) minLuma = v
+        if (v > maxLuma) maxLuma = v
+    }
+    val avg = sum / lumaSamples.size
+    val spread = maxLuma - minLuma
+    return avg < 18.0 || (spread < 6.0 && (avg < 36.0 || avg > 240.0))
 }

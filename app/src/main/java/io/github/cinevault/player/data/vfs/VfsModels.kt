@@ -46,7 +46,8 @@ data class VfsFile(
     val size: Long = 0L,
     val modifiedAt: Long = 0L,
     val mimeType: String = MediaExtensions.mimeTypeFor(name),
-    val extraUri: String? = null
+    val extraUri: String? = null,
+    val thumbnailUrl: String? = null
 )
 
 data class ExternalSubtitleRef(

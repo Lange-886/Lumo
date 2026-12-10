@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.Folder
@@ -75,7 +76,7 @@ import io.github.cinevault.player.data.vfs.MediaExtensions
 import io.github.cinevault.player.data.vfs.VfsFile
 import io.github.cinevault.player.data.vfs.WebDavXmlParser
 import io.github.cinevault.player.ui.components.BrandGlowMark
-import io.github.cinevault.player.ui.components.CloudFolderEntry
+import io.github.cinevault.player.ui.components.CloudFolderListing
 import io.github.cinevault.player.ui.components.CloudFolderPickerDialog
 import io.github.cinevault.player.ui.components.CloudWebLoginDialog
 import io.github.cinevault.player.ui.components.GlassCircleButton
@@ -89,7 +90,6 @@ import io.github.cinevault.player.ui.components.LumoFlatRow
 import io.github.cinevault.player.ui.components.LumoFlatSectionTitle
 import io.github.cinevault.player.ui.components.LumoIconType
 import io.github.cinevault.player.ui.components.LumoInlineSegmentedPill
-import io.github.cinevault.player.ui.components.LumoOutlineIcon
 import io.github.cinevault.player.ui.components.LumoPrimaryCapsuleButton
 import io.github.cinevault.player.ui.components.LumoSubpageHeader
 import io.github.cinevault.player.ui.components.SettingsArrowRow
@@ -101,15 +101,22 @@ import java.net.URLEncoder
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 
-private enum class QuickAddKind {
-    LOCAL, DIRECT_CLOUD, CLOUD_OPENLIST, NAS_AND_SERVER, WEBDAV
+private enum class NetworkStoragePreset(
+    val title: String,
+    val sourceType: SourceType
+) {
+    SMB("SMB", SourceType.SMB),
+    WEBDAV("WebDAV", SourceType.WEBDAV),
+    SYNOLOGY("群晖 NAS", SourceType.WEBDAV),
+    EMBY("Emby", SourceType.EMBY),
+    JELLYFIN("Jellyfin", SourceType.JELLYFIN)
 }
 
 private sealed interface SourcesSubPage {
     data object Root : SourcesSubPage
-    data object LocalPicker : SourcesSubPage
-    data object DirectCloud : SourcesSubPage
-    data class NetworkForm(val kind: QuickAddKind) : SourcesSubPage
+    data object AddSourceMenu : SourcesSubPage
+    data class DirectCloud(val brand: DirectCloudBrand, val fromMenu: Boolean = true) : SourcesSubPage
+    data class NetworkForm(val preset: NetworkStoragePreset) : SourcesSubPage
     data class Browse(val sourceId: String) : SourcesSubPage
 }
 
@@ -122,6 +129,7 @@ fun SourcesScreen(
     isScanning: Boolean,
     onBack: (() -> Unit)?,
     onAddSource: (name: String, type: SourceType, config: SourceConfig) -> Unit,
+    onUpdateSourceConfig: (MediaSourceEntity, String, SourceConfig, Boolean) -> Unit = { _, _, _, _ -> },
     onPickSafDirectory: () -> Unit,
     onPickLocalVideoFiles: () -> Unit,
     onAddMediaStoreSource: () -> Unit,
@@ -132,28 +140,52 @@ fun SourcesScreen(
     onDeleteSource: (MediaSourceEntity) -> Unit,
     onTestConnection: suspend (SourceType, SourceConfig) -> Result<String>,
     onListDirectory: suspend (MediaSourceEntity, String) -> Result<List<VfsFile>>,
-    onListCloudFolders: suspend (SourceType, SourceConfig, String, String) -> Result<List<CloudFolderEntry>> = { _, _, _, _ ->
-        Result.success(emptyList())
+    onListCloudFolders: suspend (SourceType, SourceConfig, String, String) -> Result<CloudFolderListing> = { _, _, _, _ ->
+        Result.success(CloudFolderListing(emptyList()))
     },
     onRenameFile: suspend (MediaSourceEntity, String, String) -> Result<String>,
     onPlayBrowsedFile: (MediaSourceEntity, VfsFile) -> Unit,
     onSubPageStateChanged: (Boolean) -> Unit
 ) {
+    val json = remember { Json { ignoreUnknownKeys = true } }
     var subPage by remember { mutableStateOf<SourcesSubPage>(SourcesSubPage.Root) }
     var tabletSelectedSourceId by remember { mutableStateOf<String?>(null) }
+
+    // Instant multi-folder picker for an already-logged-in cloud drive (reuses saved credentials without affecting existing mounted folders)
+    var quickAddCloudBrand by remember { mutableStateOf<DirectCloudBrand?>(null) }
 
     LaunchedEffect(subPage) {
         onSubPageStateChanged(subPage != SourcesSubPage.Root)
     }
 
     BackHandler(enabled = subPage != SourcesSubPage.Root) {
-        subPage = SourcesSubPage.Root
+        subPage = when (val cur = subPage) {
+            is SourcesSubPage.DirectCloud -> if (cur.fromMenu) SourcesSubPage.AddSourceMenu else SourcesSubPage.Root
+            is SourcesSubPage.NetworkForm -> SourcesSubPage.AddSourceMenu
+            else -> SourcesSubPage.Root
+        }
+    }
+
+    fun handleSelectCloudBrand(brand: DirectCloudBrand, fromMenu: Boolean) {
+        val reusable = findReusableCloudConfig(sources, brand, json)
+        if (reusable != null) {
+            quickAddCloudBrand = brand
+        } else {
+            subPage = SourcesSubPage.DirectCloud(brand = brand, fromMenu = fromMenu)
+        }
     }
 
     when (val page = subPage) {
-        SourcesSubPage.LocalPicker -> {
-            LocalSourcePickerScreen(
+        SourcesSubPage.AddSourceMenu -> {
+            AddSourceMenuScreen(
+                sources = sources,
                 onBack = { subPage = SourcesSubPage.Root },
+                onPickNetworkPreset = { preset ->
+                    subPage = SourcesSubPage.NetworkForm(preset)
+                },
+                onPickCloudBrand = { brand ->
+                    handleSelectCloudBrand(brand, fromMenu = true)
+                },
                 onPickSafDirectory = {
                     subPage = SourcesSubPage.Root
                     onPickSafDirectory()
@@ -161,21 +193,21 @@ fun SourcesScreen(
                 onPickLocalVideoFiles = {
                     subPage = SourcesSubPage.Root
                     onPickLocalVideoFiles()
-                },
-                onAddMediaStoreSource = {
-                    subPage = SourcesSubPage.Root
-                    onAddMediaStoreSource()
-                },
-                onAddDemoSource = {
-                    subPage = SourcesSubPage.Root
-                    onAddDemoSource()
                 }
             )
         }
 
-        SourcesSubPage.DirectCloud -> {
+        is SourcesSubPage.DirectCloud -> {
+            val (mountedIds, mountedPaths) = remember(sources, page.brand) {
+                extractMountedCloudFolderKeys(sources, page.brand, json)
+            }
             DirectCloudSourceScreen(
-                onBack = { subPage = SourcesSubPage.Root },
+                initialBrand = page.brand,
+                mountedFolderIds = mountedIds,
+                mountedFolderPaths = mountedPaths,
+                onBack = {
+                    subPage = if (page.fromMenu) SourcesSubPage.AddSourceMenu else SourcesSubPage.Root
+                },
                 onTestConnection = onTestConnection,
                 onListCloudFolders = onListCloudFolders,
                 onSave = { name, type, cfg ->
@@ -187,8 +219,8 @@ fun SourcesScreen(
 
         is SourcesSubPage.NetworkForm -> {
             NetworkSourceFormScreen(
-                kind = page.kind,
-                onBack = { subPage = SourcesSubPage.Root },
+                preset = page.preset,
+                onBack = { subPage = SourcesSubPage.AddSourceMenu },
                 onTestConnection = onTestConnection,
                 onListCloudFolders = onListCloudFolders,
                 onSave = { name, type, cfg ->
@@ -209,6 +241,10 @@ fun SourcesScreen(
                     bottomContentPadding = 24.dp,
                     onBack = { subPage = SourcesSubPage.Root },
                     onListDirectory = onListDirectory,
+                    onListCloudFolders = onListCloudFolders,
+                    onUpdateSourceConfig = { newName, newCfg, rescan ->
+                        onUpdateSourceConfig(target, newName, newCfg, rescan)
+                    },
                     onRenameFile = onRenameFile,
                     onPlayFile = { onPlayBrowsedFile(target, it) },
                     onScanSource = { onScanSource(target) },
@@ -222,13 +258,6 @@ fun SourcesScreen(
         }
 
         SourcesSubPage.Root -> {
-            val routeAddNetwork: (QuickAddKind) -> Unit = { kind ->
-                subPage = if (kind == QuickAddKind.DIRECT_CLOUD) {
-                    SourcesSubPage.DirectCloud
-                } else {
-                    SourcesSubPage.NetworkForm(kind)
-                }
-            }
             if (isTablet && sources.isNotEmpty()) {
                 val activeSource = sources.firstOrNull { it.id == tabletSelectedSourceId } ?: sources.first()
                 Row(modifier = Modifier.fillMaxSize()) {
@@ -241,12 +270,11 @@ fun SourcesScreen(
                             selectedSourceId = activeSource.id,
                             bottomContentPadding = 36.dp,
                             onBack = null,
-                            onPickSafDirectory = onPickSafDirectory,
-                            onPickLocalVideoFiles = onPickLocalVideoFiles,
+                            onOpenAddSourceMenu = { subPage = SourcesSubPage.AddSourceMenu },
+                            onAddMoreCloudFolder = { brand -> handleSelectCloudBrand(brand, fromMenu = false) },
                             onAddMediaStoreSource = onAddMediaStoreSource,
                             onAddDemoSource = onAddDemoSource,
                             onScanAll = onScanAllSources,
-                            onQuickAddNetwork = routeAddNetwork,
                             onSelectSource = { tabletSelectedSourceId = it.id }
                         )
                     }
@@ -258,6 +286,10 @@ fun SourcesScreen(
                             bottomContentPadding = 24.dp,
                             onBack = {},
                             onListDirectory = onListDirectory,
+                            onListCloudFolders = onListCloudFolders,
+                            onUpdateSourceConfig = { newName, newCfg, rescan ->
+                                onUpdateSourceConfig(activeSource, newName, newCfg, rescan)
+                            },
                             onRenameFile = onRenameFile,
                             onPlayFile = { onPlayBrowsedFile(activeSource, it) },
                             onScanSource = { onScanSource(activeSource) },
@@ -278,21 +310,64 @@ fun SourcesScreen(
                     selectedSourceId = null,
                     bottomContentPadding = if (isTablet) 36.dp else 96.dp,
                     onBack = onBack,
-                    onPickSafDirectory = onPickSafDirectory,
-                    onPickLocalVideoFiles = onPickLocalVideoFiles,
+                    onOpenAddSourceMenu = { subPage = SourcesSubPage.AddSourceMenu },
+                    onAddMoreCloudFolder = { brand -> handleSelectCloudBrand(brand, fromMenu = false) },
                     onAddMediaStoreSource = onAddMediaStoreSource,
                     onAddDemoSource = onAddDemoSource,
                     onScanAll = onScanAllSources,
-                    onQuickAddNetwork = routeAddNetwork,
                     onSelectSource = { subPage = SourcesSubPage.Browse(it.id) }
                 )
             }
         }
     }
+
+    // Instant Multi-Folder Cloud Picker Dialog (reuses logged-in credentials, adds a NEW independent folder source)
+    val activeQuickBrand = quickAddCloudBrand
+    if (activeQuickBrand != null) {
+        val savedCfg = remember(sources, activeQuickBrand) {
+            findReusableCloudConfig(sources, activeQuickBrand, json)
+        }
+        if (savedCfg == null) {
+            quickAddCloudBrand = null
+            subPage = SourcesSubPage.DirectCloud(brand = activeQuickBrand, fromMenu = subPage == SourcesSubPage.AddSourceMenu)
+        } else {
+            val browseCfg = remember(savedCfg, activeQuickBrand) {
+                buildCloudRootBrowsingConfig(savedCfg, activeQuickBrand)
+            }
+            val (mountedIds, mountedPaths) = remember(sources, activeQuickBrand) {
+                extractMountedCloudFolderKeys(sources, activeQuickBrand, json)
+            }
+            CloudFolderPickerDialog(
+                title = "添加${activeQuickBrand.title}文件夹",
+                rootFolderId = activeQuickBrand.rootFolderId(),
+                rootDisplayName = "${activeQuickBrand.title}根目录",
+                mountedFolderIds = mountedIds,
+                mountedFolderPaths = mountedPaths,
+                confirmButtonText = "添加此文件夹",
+                secondaryActionLabel = "切换账号",
+                onSecondaryAction = {
+                    val reopenFromMenu = subPage == SourcesSubPage.AddSourceMenu
+                    quickAddCloudBrand = null
+                    subPage = SourcesSubPage.DirectCloud(brand = activeQuickBrand, fromMenu = reopenFromMenu)
+                },
+                listFolders = { folderId, path ->
+                    onListCloudFolders(activeQuickBrand.sourceType, browseCfg, folderId, path)
+                },
+                onSelectFolder = { folderId, path, displayName ->
+                    val newCfg = buildAdditionalCloudFolderConfig(savedCfg, activeQuickBrand, folderId, path)
+                    val newName = buildAdditionalFolderSourceName(activeQuickBrand, path, displayName)
+                    quickAddCloudBrand = null
+                    onAddSource(newName, activeQuickBrand.sourceType, newCfg)
+                    subPage = SourcesSubPage.Root
+                },
+                onDismiss = { quickAddCloudBrand = null }
+            )
+        }
+    }
 }
 
 /**
- * Exact Lumo UI v2 Page 4 — 视频来源 (Clean flat hairline sections: 添加来源 / 已添加 / 文件统计).
+ * Sources overview — Ordered strictly as: 已添加 -> 文件统计 -> 添加来源 -> 其他.
  */
 @Composable
 private fun LumoSourcesOverview(
@@ -303,16 +378,35 @@ private fun LumoSourcesOverview(
     selectedSourceId: String?,
     bottomContentPadding: Dp,
     onBack: (() -> Unit)?,
-    onPickSafDirectory: () -> Unit,
-    onPickLocalVideoFiles: () -> Unit,
+    onOpenAddSourceMenu: () -> Unit,
+    onAddMoreCloudFolder: (DirectCloudBrand) -> Unit,
     onAddMediaStoreSource: () -> Unit,
     onAddDemoSource: () -> Unit,
     onScanAll: () -> Unit,
-    onQuickAddNetwork: (QuickAddKind) -> Unit,
     onSelectSource: (MediaSourceEntity) -> Unit
 ) {
     val ext = LocalCineVaultColors.current
     val json = remember { Json { ignoreUnknownKeys = true } }
+
+    val parsedEntries = remember(sources) {
+        sources.map { src ->
+            val cfg = runCatching { json.decodeFromString<SourceConfig>(src.configJson) }.getOrDefault(SourceConfig())
+            val brand = DirectCloudBrand.fromSource(src, cfg)
+            Triple(src, cfg, brand)
+        }
+    }
+    val cloudBrandGroups = remember(parsedEntries) {
+        val grouped = LinkedHashMap<DirectCloudBrand, MutableList<Pair<MediaSourceEntity, SourceConfig>>>()
+        for ((src, cfg, brand) in parsedEntries) {
+            if (brand != null) {
+                grouped.getOrPut(brand) { mutableListOf() }.add(src to cfg)
+            }
+        }
+        grouped.entries.map { it.key to it.value.toList() }
+    }
+    val nonCloudEntries = remember(parsedEntries) {
+        parsedEntries.filter { it.third == null }.map { it.first to it.second }
+    }
 
     val filesByItemId = remember(allFiles) { allFiles.groupBy { it.mediaItemId ?: "" } }
     val categorized = remember(allItems, filesByItemId) {
@@ -338,118 +432,241 @@ private fun LumoSourcesOverview(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 2.dp, bottom = bottomContentPadding)
         ) {
-            // 1. 添加来源 (Direct Commercial Cloud / Local SAF / Local Files / WebDAV Gateway / NAS SMB·Emby·Jellyfin)
-            item { LumoFlatSectionTitle("添加来源") }
-            item {
-                LumoFlatRow(
-                    title = "直连商业网盘",
-                    leadingIcon = LumoIconType.CLOUD,
-                    trailingValue = "夸克 · 115 · 阿里 · 123 · PikPak",
-                    onClick = { onQuickAddNetwork(QuickAddKind.DIRECT_CLOUD) }
-                )
-            }
-            item {
-                LumoFlatRow(
-                    title = "本地目录 / U 盘",
-                    leadingIcon = LumoIconType.FOLDER,
-                    trailingValue = "选择文件夹",
-                    onClick = onPickSafDirectory
-                )
-            }
-            item {
-                LumoFlatRow(
-                    title = "本地视频文件",
-                    leadingIcon = LumoIconType.FOLDER,
-                    trailingValue = "选择单个或多个",
-                    onClick = onPickLocalVideoFiles
-                )
-            }
-            item {
-                LumoFlatRow(
-                    title = "网盘网关 / WebDAV",
-                    leadingIcon = LumoIconType.CLOUD,
-                    trailingValue = "OpenList · CD2 · 群晖",
-                    onClick = { onQuickAddNetwork(QuickAddKind.CLOUD_OPENLIST) }
-                )
-            }
-            item {
-                LumoFlatRow(
-                    title = "NAS / 媒体服务器",
-                    leadingIcon = LumoIconType.NAS,
-                    trailingValue = "SMB · Emby · Jellyfin",
-                    onClick = { onQuickAddNetwork(QuickAddKind.NAS_AND_SERVER) }
-                )
-            }
-
-            // 2. 已添加
+            // 1. 已添加 (Cloud drives show brand header + concrete mounted folders underneath)
             item { LumoFlatSectionTitle("已添加") }
             if (sources.isEmpty()) {
                 item {
                     LumoFlatRow(
-                        title = "本机视频库",
+                        title = "暂无已添加来源",
+                        subtitle = "点击下方「添加来源」挂载网盘、本地目录或 NAS",
                         leadingIcon = LumoIconType.FOLDER,
-                        trailingValue = "一键导入",
-                        onClick = onAddMediaStoreSource
-                    )
-                }
-                item {
-                    LumoFlatRow(
-                        title = "示例目录（开源演示影院）",
-                        leadingIcon = LumoIconType.CLOUD,
-                        trailingValue = "加载 CC 片单",
-                        onClick = onAddDemoSource
+                        trailingValue = "去添加",
+                        onClick = onOpenAddSourceMenu
                     )
                 }
             } else {
-                items(sources, key = { it.id }) { src ->
-                    val type = SourceType.fromString(src.type)
-                    val cfg = remember(src.configJson) {
-                        runCatching { json.decodeFromString<SourceConfig>(src.configJson) }.getOrDefault(SourceConfig())
-                    }
-                    val iconType = when (type) {
-                        SourceType.LOCAL_SAF, SourceType.LOCAL_FILES, SourceType.LOCAL_MEDIASTORE -> LumoIconType.FOLDER
-                        SourceType.SMB, SourceType.EMBY, SourceType.JELLYFIN -> LumoIconType.NAS
-                        SourceType.QUARK, SourceType.PAN115, SourceType.ALIYUN, SourceType.WEBDAV, SourceType.DEMO -> LumoIconType.CLOUD
-                    }
-                    val rightLabel = when (type) {
-                        SourceType.DEMO -> "示例目录"
-                        SourceType.LOCAL_SAF -> "本地目录"
-                        SourceType.LOCAL_FILES -> "已选文件"
-                        SourceType.LOCAL_MEDIASTORE -> "本机媒体库"
-                        SourceType.QUARK -> "夸克网盘"
-                        SourceType.PAN115 -> "115网盘"
-                        SourceType.ALIYUN -> "阿里云盘"
-                        SourceType.SMB -> cfg.host.ifBlank { "SMB" }
-                        SourceType.WEBDAV -> when (cfg.presetTag) {
-                            "OPENLIST" -> "OpenList"
-                            "CLOUDDRIVE2" -> "CloudDrive2"
-                            "PAN123" -> "123云盘"
-                            "PIKPAK" -> "PikPak"
-                            "JIANGUOYUN" -> "坚果云"
-                            else -> "WebDAV"
+                // Cloud drive groups: show concrete folders under each cloud brand + quick "+ 添加文件夹"
+                items(cloudBrandGroups, key = { "cloud_group_${it.first.name}" }) { (brand, folderList) ->
+                    Spacer(Modifier.height(6.dp))
+                    GroupedCard {
+                        // Brand header row with "+ 添加文件夹"
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            StorageBrandBadge(kind = brand.badgeKind(), size = 26.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = brand.title,
+                                    color = ext.textPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "已挂载 ${folderList.size} 个文件夹",
+                                    color = ext.textSecondary,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            Surface(
+                                onClick = { onAddMoreCloudFolder(brand) },
+                                shape = CircleShape,
+                                color = ext.tintedBg,
+                                border = BorderStroke(1.dp, ext.accent.copy(alpha = 0.35f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = null,
+                                        tint = ext.iconAccent,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "添加文件夹",
+                                        color = ext.iconAccent,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
-                        SourceType.EMBY -> "Emby"
-                        SourceType.JELLYFIN -> "Jellyfin"
+
+                        // Concrete mounted folders under this cloud drive
+                        folderList.forEach { (src, cfg) ->
+                            GroupedHairline(startIndent = 14.dp)
+                            val (folderTitle, folderSubtitle) = remember(src.name, src.configJson) {
+                                formatMountedCloudFolderDisplay(src, cfg, brand)
+                            }
+                            val isSelected = src.id == selectedSourceId
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(if (isSelected) ext.tintedBg else Color.Transparent)
+                                    .clickable { onSelectSource(src) }
+                                    .padding(start = 18.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Folder,
+                                    contentDescription = null,
+                                    tint = ext.iconAccent,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = folderTitle,
+                                        color = ext.textPrimary,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(Modifier.height(1.dp))
+                                    Text(
+                                        text = folderSubtitle,
+                                        color = ext.textSecondary,
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                val statusText = when {
+                                    !src.enabled -> "已停用"
+                                    src.itemCount > 0 -> "${src.itemCount} 项"
+                                    else -> "浏览"
+                                }
+                                Text(
+                                    text = statusText,
+                                    color = ext.textSecondary,
+                                    fontSize = 12.5.sp
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = ext.textSecondary.copy(alpha = 0.6f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
-                    val isSelected = src.id == selectedSourceId
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isSelected) ext.tintedBg else Color.Transparent)
-                    ) {
-                        LumoFlatRow(
-                            title = src.name,
-                            leadingIcon = iconType,
-                            trailingValue = rightLabel,
-                            showChevron = true,
-                            onClick = { onSelectSource(src) }
-                        )
+                    Spacer(Modifier.height(4.dp))
+                }
+
+                // Local / SMB / Standard WebDAV / Emby / Jellyfin / Demo sources
+                if (nonCloudEntries.isNotEmpty()) {
+                    item(key = "non_cloud_group") {
+                        Spacer(Modifier.height(6.dp))
+                        GroupedCard {
+                            nonCloudEntries.forEachIndexed { idx, (src, cfg) ->
+                                val type = SourceType.fromString(src.type)
+                                val badgeKind = when (type) {
+                                    SourceType.LOCAL_SAF, SourceType.LOCAL_MEDIASTORE -> StorageBadgeKind.LOCAL_FOLDER
+                                    SourceType.LOCAL_FILES -> StorageBadgeKind.LOCAL_FILE
+                                    SourceType.SMB -> StorageBadgeKind.SMB
+                                    SourceType.WEBDAV -> if (cfg.presetTag == "SYNOLOGY") StorageBadgeKind.SYNOLOGY else StorageBadgeKind.WEBDAV
+                                    SourceType.EMBY -> StorageBadgeKind.EMBY
+                                    SourceType.JELLYFIN -> StorageBadgeKind.JELLYFIN
+                                    SourceType.DEMO -> StorageBadgeKind.DEMO
+                                    else -> StorageBadgeKind.WEBDAV
+                                }
+                                val rightLabel = when (type) {
+                                    SourceType.DEMO -> "示例目录"
+                                    SourceType.LOCAL_SAF -> "本地目录"
+                                    SourceType.LOCAL_FILES -> "已选文件"
+                                    SourceType.LOCAL_MEDIASTORE -> "本机媒体库"
+                                    SourceType.SMB -> "SMB"
+                                    SourceType.WEBDAV -> when (cfg.presetTag) {
+                                        "OPENLIST" -> "OpenList"
+                                        "CLOUDDRIVE2" -> "CloudDrive2"
+                                        "SYNOLOGY" -> "群晖 NAS"
+                                        else -> "WebDAV"
+                                    }
+                                    SourceType.EMBY -> "Emby"
+                                    SourceType.JELLYFIN -> "Jellyfin"
+                                    else -> type.label
+                                }
+                                val concreteSubtitle = when (type) {
+                                    SourceType.SMB -> buildString {
+                                        append(cfg.host.ifBlank { "SMB" })
+                                        if (cfg.shareName.isNotBlank()) append("/${cfg.shareName}")
+                                        if (cfg.basePath.isNotBlank() && cfg.basePath != "/") append(cfg.basePath)
+                                    }
+                                    SourceType.WEBDAV, SourceType.EMBY, SourceType.JELLYFIN ->
+                                        cfg.baseUrl.removePrefix("https://").removePrefix("http://").ifBlank { rightLabel }
+                                    SourceType.LOCAL_FILES -> "已选 ${cfg.fileUris.size} 个本地视频"
+                                    SourceType.LOCAL_SAF -> "已授权文件夹 · ${src.itemCount} 项"
+                                    SourceType.LOCAL_MEDIASTORE -> "系统视频库 · ${src.itemCount} 项"
+                                    SourceType.DEMO -> "Blender 开源影院 (CC)"
+                                    else -> ""
+                                }
+                                val isSelected = src.id == selectedSourceId
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(if (isSelected) ext.tintedBg else Color.Transparent)
+                                        .clickable { onSelectSource(src) }
+                                        .padding(horizontal = 14.dp, vertical = 13.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    StorageBrandBadge(kind = badgeKind, size = 28.dp)
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = src.name,
+                                            color = ext.textPrimary,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (concreteSubtitle.isNotBlank()) {
+                                            Spacer(Modifier.height(1.dp))
+                                            Text(
+                                                text = concreteSubtitle,
+                                                color = ext.textSecondary,
+                                                fontSize = 11.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = rightLabel,
+                                        color = ext.textSecondary,
+                                        fontSize = 12.5.sp,
+                                        maxLines = 1
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                        contentDescription = null,
+                                        tint = ext.textSecondary.copy(alpha = 0.6f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                if (idx < nonCloudEntries.lastIndex) {
+                                    GroupedHairline(startIndent = 54.dp)
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // 3. 文件统计 (Exact Lumo UI v2 Page 4)
+            // 2. 文件统计
             item { LumoFlatSectionTitle("文件统计") }
             item {
                 LumoFlatRow(
@@ -493,154 +710,216 @@ private fun LumoSourcesOverview(
                     onClick = null
                 )
             }
+
+            // 3. 添加来源 (Secondary Menu Entry)
+            item { LumoFlatSectionTitle("添加来源") }
             item {
                 LumoFlatRow(
-                    title = if (isScanning) "正在扫描…" else "重新扫描",
+                    title = "添加存储与媒体源",
+                    subtitle = "SMB · WebDAV · 夸克 · 百度 · 阿里 · 115 · 本地目录",
+                    leadingIcon = LumoIconType.PLUS,
+                    trailingValue = "全部",
+                    showChevron = true,
+                    onClick = onOpenAddSourceMenu
+                )
+            }
+
+            // 4. 其他
+            item { LumoFlatSectionTitle("其他") }
+            item {
+                LumoFlatRow(
+                    title = if (isScanning) "正在扫描全部来源…" else "重新扫描全部来源",
                     leadingIcon = LumoIconType.REFRESH,
                     trailingValue = null,
                     showChevron = true,
-                    showDivider = true,
                     onClick = if (isScanning) null else onScanAll
+                )
+            }
+            item {
+                LumoFlatRow(
+                    title = "扫描本机相册 / 视频库",
+                    leadingIcon = LumoIconType.FOLDER,
+                    trailingValue = "一键导入",
+                    showChevron = true,
+                    onClick = onAddMediaStoreSource
+                )
+            }
+            item {
+                LumoFlatRow(
+                    title = "开源演示影院 (CC)",
+                    leadingIcon = LumoIconType.CLOUD,
+                    trailingValue = "加载示例",
+                    showChevron = true,
+                    showDivider = true,
+                    onClick = onAddDemoSource
                 )
             }
         }
     }
 }
 
+/**
+ * Secondary Menu — "添加来源" in clean iOS/VidHub grouped list layout (matching IMG_2417.HEIC).
+ */
 @Composable
-private fun SourceStatChip(text: String) {
-    val ext = LocalCineVaultColors.current
-    Surface(
-        shape = CircleShape,
-        color = ext.pillTrack
-    ) {
-        Text(
-            text = text,
-            color = ext.textSecondary,
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-        )
-    }
-}
-
-@Composable
-private fun QuickAddTile(
-    label: String,
-    icon: LumoIconType,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+private fun AddSourceMenuScreen(
+    sources: List<MediaSourceEntity>,
+    onBack: () -> Unit,
+    onPickNetworkPreset: (NetworkStoragePreset) -> Unit,
+    onPickCloudBrand: (DirectCloudBrand) -> Unit,
+    onPickSafDirectory: () -> Unit,
+    onPickLocalVideoFiles: () -> Unit
 ) {
-    val ext = LocalCineVaultColors.current
-    Surface(
-        onClick = onClick,
-        modifier = modifier.height(82.dp),
-        shape = RoundedCornerShape(16.dp),
-        color = ext.card,
-        border = BorderStroke(1.dp, ext.cardBorder),
-        shadowElevation = 0.dp
-    ) {
-        Column(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            LumoOutlineIcon(
-                type = icon,
-                tint = ext.iconAccent,
-                size = 24.dp,
-                strokeWidth = 1.7.dp
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = label,
-                color = ext.textPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+    val json = remember { Json { ignoreUnknownKeys = true } }
+    val cloudLoggedInMap = remember(sources) {
+        DirectCloudBrand.entries.associateWith { brand ->
+            findReusableCloudConfig(sources, brand, json) != null
         }
     }
-}
 
-@Composable
-private fun LocalSourcePickerScreen(
-    onBack: () -> Unit,
-    onPickSafDirectory: () -> Unit,
-    onPickLocalVideoFiles: () -> Unit,
-    onAddMediaStoreSource: () -> Unit,
-    onAddDemoSource: () -> Unit
-) {
-    val ext = LocalCineVaultColors.current
     Column(modifier = Modifier.fillMaxSize()) {
-        LumoSubpageHeader(title = "本地目录", onBack = onBack)
+        LumoSubpageHeader(title = "添加来源", onBack = onBack)
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 680.dp)
                 .align(Alignment.CenterHorizontally),
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            item { GroupedSectionHeader("选择导入方式") }
+            // Section 1: 本地存储
+            item { GroupedSectionHeader("本地存储") }
             item {
                 GroupedCard {
-                    SettingsArrowRow(
-                        title = "挂载本地文件夹 (SAF)",
-                        subtitle = "推荐：自动读取同目录字幕、.nfo 元数据，支持批量重命名",
+                    AddStorageListRow(
+                        badge = StorageBadgeKind.LOCAL_FOLDER,
+                        title = "本地目录 / U 盘",
                         onClick = onPickSafDirectory
                     )
-                    GroupedHairline()
-                    SettingsArrowRow(
-                        title = "多选本地视频文件",
-                        subtitle = "快速挑选手机或平板中的单个或多个视频入库",
+                    GroupedHairline(startIndent = 58.dp)
+                    AddStorageListRow(
+                        badge = StorageBadgeKind.LOCAL_FILE,
+                        title = "本地视频文件",
                         onClick = onPickLocalVideoFiles
-                    )
-                    GroupedHairline()
-                    SettingsArrowRow(
-                        title = "扫描本机相册 / 视频库",
-                        subtitle = "一键自动发现设备中的视频文件",
-                        onClick = onAddMediaStoreSource
                     )
                 }
             }
 
-            item { GroupedSectionHeader("开源演示片库") }
+            // Section 2: 云盘存储
+            item { GroupedSectionHeader("云盘存储") }
             item {
                 GroupedCard {
-                    SettingsArrowRow(
-                        title = "Blender 开源影院 (CC)",
-                        subtitle = "零版权风险 CC BY 3.0 影片，快速体验首页与双内核播放",
-                        onClick = onAddDemoSource
+                    val cloudBrands = listOf(
+                        DirectCloudBrand.QUARK,
+                        DirectCloudBrand.BAIDU,
+                        DirectCloudBrand.ALIYUN,
+                        DirectCloudBrand.PAN115,
+                        DirectCloudBrand.PAN123,
+                        DirectCloudBrand.PIKPAK,
+                        DirectCloudBrand.JIANGUOYUN
                     )
+                    cloudBrands.forEachIndexed { idx, brand ->
+                        val hasAccount = cloudLoggedInMap[brand] == true
+                        AddStorageListRow(
+                            badge = brand.badgeKind(),
+                            title = brand.title,
+                            trailingHint = if (hasAccount) "添加文件夹" else null,
+                            accentTrailing = hasAccount,
+                            onClick = { onPickCloudBrand(brand) }
+                        )
+                        if (idx < cloudBrands.lastIndex) {
+                            GroupedHairline(startIndent = 58.dp)
+                        }
+                    }
                 }
             }
+
+            // Section 3: 网络存储
+            item { GroupedSectionHeader("网络存储") }
             item {
-                Text(
-                    text = "所有本地文件均在设备端直接解析与播放，不上传任何文件路径或个人数据。",
-                    color = ext.textSecondary,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
-                )
+                GroupedCard {
+                    AddStorageListRow(
+                        badge = StorageBadgeKind.SMB,
+                        title = "SMB",
+                        onClick = { onPickNetworkPreset(NetworkStoragePreset.SMB) }
+                    )
+                    GroupedHairline(startIndent = 58.dp)
+                    AddStorageListRow(
+                        badge = StorageBadgeKind.WEBDAV,
+                        title = "WebDAV",
+                        trailingHint = "OpenList · CD2",
+                        onClick = { onPickNetworkPreset(NetworkStoragePreset.WEBDAV) }
+                    )
+                    GroupedHairline(startIndent = 58.dp)
+                    AddStorageListRow(
+                        badge = StorageBadgeKind.SYNOLOGY,
+                        title = "群晖 NAS",
+                        onClick = { onPickNetworkPreset(NetworkStoragePreset.SYNOLOGY) }
+                    )
+                    GroupedHairline(startIndent = 58.dp)
+                    AddStorageListRow(
+                        badge = StorageBadgeKind.EMBY,
+                        title = "Emby",
+                        onClick = { onPickNetworkPreset(NetworkStoragePreset.EMBY) }
+                    )
+                    GroupedHairline(startIndent = 58.dp)
+                    AddStorageListRow(
+                        badge = StorageBadgeKind.JELLYFIN,
+                        title = "Jellyfin",
+                        onClick = { onPickNetworkPreset(NetworkStoragePreset.JELLYFIN) }
+                    )
+                }
             }
         }
     }
 }
 
-private enum class DirectCloudBrand(
-    val title: String,
-    val badge: String,
-    val sourceType: SourceType,
-    val presetTag: String,
-    val defaultWebDavEndpoint: String = ""
+@Composable
+private fun AddStorageListRow(
+    badge: StorageBadgeKind,
+    title: String,
+    trailingHint: String? = null,
+    accentTrailing: Boolean = false,
+    onClick: () -> Unit
 ) {
-    QUARK("夸克网盘", "内置扫码", SourceType.QUARK, "QUARK"),
-    PAN115("115网盘", "内置扫码", SourceType.PAN115, "PAN115"),
-    ALIYUN("阿里云盘", "自动提取", SourceType.ALIYUN, "ALIYUN_RESOURCE"),
-    PAN123("123云盘", "官方WebDAV", SourceType.WEBDAV, "PAN123", "https://webdav.123pan.cn/webdav"),
-    PIKPAK("PikPak", "官方WebDAV", SourceType.WEBDAV, "PIKPAK", "https://dav.mypikpak.com"),
-    JIANGUOYUN("坚果云", "官方WebDAV", SourceType.WEBDAV, "JIANGUOYUN", "https://dav.jianguoyun.com/dav/")
+    val ext = LocalCineVaultColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        StorageBrandBadge(kind = badge, size = 30.dp)
+        Spacer(Modifier.width(14.dp))
+        Text(
+            text = title,
+            color = ext.textPrimary,
+            fontSize = 15.5.sp,
+            fontWeight = FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (!trailingHint.isNullOrBlank()) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = trailingHint,
+                color = if (accentTrailing) ext.iconAccent else ext.textSecondary,
+                fontSize = 12.5.sp,
+                fontWeight = if (accentTrailing) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1
+            )
+        }
+        Spacer(Modifier.width(4.dp))
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = ext.textSecondary.copy(alpha = 0.55f),
+            modifier = Modifier.size(18.dp)
+        )
+    }
 }
 
 internal fun appendEncodedWebDavSubpath(endpointUrl: String, subPath: String): String {
@@ -670,67 +949,51 @@ internal fun appendEncodedWebDavSubpath(endpointUrl: String, subPath: String): S
 
 @Composable
 private fun DirectCloudSourceScreen(
+    initialBrand: DirectCloudBrand,
+    mountedFolderIds: Set<String> = emptySet(),
+    mountedFolderPaths: Set<String> = emptySet(),
     onBack: () -> Unit,
     onTestConnection: suspend (SourceType, SourceConfig) -> Result<String>,
-    onListCloudFolders: suspend (SourceType, SourceConfig, String, String) -> Result<List<CloudFolderEntry>>,
+    onListCloudFolders: suspend (SourceType, SourceConfig, String, String) -> Result<CloudFolderListing>,
     onSave: (String, SourceType, SourceConfig) -> Unit
 ) {
     val ext = LocalCineVaultColors.current
     val scope = rememberCoroutineScope()
 
-    var selectedBrand by remember { mutableStateOf(DirectCloudBrand.QUARK) }
-    var name by remember { mutableStateOf("夸克网盘") }
+    val selectedBrand = initialBrand
+    var name by remember(initialBrand) { mutableStateOf(initialBrand.title) }
 
-    // Direct API Cloud Auth State (Quark / 115 / Aliyun)
-    var authCookie by remember { mutableStateOf("") }
-    var accessToken by remember { mutableStateOf("") }
-    var refreshToken by remember { mutableStateOf("") }
-    var capturedDefaultDriveId by remember { mutableStateOf("") }
-    var capturedResourceDriveId by remember { mutableStateOf("") }
-    var manualDriveId by remember { mutableStateOf("") }
-    var userAgent by remember { mutableStateOf("") }
-    var nickName by remember { mutableStateOf("") }
-    var aliyunDriveSpaceIdx by remember { mutableStateOf(0) } // 0 = 资源库, 1 = 备份盘
+    // Direct API Cloud Auth State (Quark / Baidu / 115 / Aliyun)
+    var authCookie by remember(initialBrand) { mutableStateOf("") }
+    var accessToken by remember(initialBrand) { mutableStateOf("") }
+    var refreshToken by remember(initialBrand) { mutableStateOf("") }
+    var capturedDefaultDriveId by remember(initialBrand) { mutableStateOf("") }
+    var capturedResourceDriveId by remember(initialBrand) { mutableStateOf("") }
+    var manualDriveId by remember(initialBrand) { mutableStateOf("") }
+    var userAgent by remember(initialBrand) { mutableStateOf("") }
+    var nickName by remember(initialBrand) { mutableStateOf("") }
+    var aliyunDriveSpaceIdx by remember(initialBrand) { mutableStateOf(0) } // 0 = 资源库, 1 = 备份盘
 
     // WebDAV Cloud State (123 / PikPak / 坚果云)
-    var webDavEndpoint by remember { mutableStateOf(DirectCloudBrand.PAN123.defaultWebDavEndpoint) }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    var webDavEndpoint by remember(initialBrand) {
+        mutableStateOf(initialBrand.defaultWebDavEndpoint.ifBlank { DirectCloudBrand.PAN123.defaultWebDavEndpoint })
+    }
+    var username by remember(initialBrand) { mutableStateOf("") }
+    var password by remember(initialBrand) { mutableStateOf("") }
 
     // Selected Folder State
-    var selectedFolderId by remember { mutableStateOf("0") }
-    var selectedFolderPath by remember { mutableStateOf("/") }
-    var showManualCredentialFields by remember { mutableStateOf(false) }
+    var selectedFolderId by remember(initialBrand) { mutableStateOf(initialBrand.rootFolderId()) }
+    var selectedFolderPath by remember(initialBrand) { mutableStateOf("/") }
+    var showManualCredentialFields by remember(initialBrand) { mutableStateOf(false) }
 
     // Dialog States
-    var showWebLoginDialog by remember { mutableStateOf(false) }
-    var showFolderPickerDialog by remember { mutableStateOf(false) }
+    var showWebLoginDialog by remember(initialBrand) { mutableStateOf(false) }
+    var showFolderPickerDialog by remember(initialBrand) { mutableStateOf(false) }
 
     // Connection Test State
-    var testing by remember { mutableStateOf(false) }
-    var testMessage by remember { mutableStateOf<String?>(null) }
-    var testSuccess by remember { mutableStateOf<Boolean?>(null) }
-
-    fun switchBrand(brand: DirectCloudBrand) {
-        if (brand == selectedBrand) return
-        val prevDefaultPrefix = selectedBrand.title
-        selectedBrand = brand
-        testMessage = null
-        testSuccess = null
-        showManualCredentialFields = false
-        selectedFolderPath = "/"
-        selectedFolderId = when (brand.sourceType) {
-            SourceType.QUARK, SourceType.PAN115 -> "0"
-            SourceType.ALIYUN -> "root"
-            else -> "/"
-        }
-        if (brand.sourceType == SourceType.WEBDAV) {
-            webDavEndpoint = brand.defaultWebDavEndpoint
-        }
-        if (name.isBlank() || name.startsWith(prevDefaultPrefix) || DirectCloudBrand.entries.any { name == it.title }) {
-            name = brand.title
-        }
-    }
+    var testing by remember(initialBrand) { mutableStateOf(false) }
+    var testMessage by remember(initialBrand) { mutableStateOf<String?>(null) }
+    var testSuccess by remember(initialBrand) { mutableStateOf<Boolean?>(null) }
 
     val effectiveAliyunDriveId = when {
         manualDriveId.trim().isNotBlank() -> manualDriveId.trim()
@@ -742,7 +1005,16 @@ private fun DirectCloudSourceScreen(
         DirectCloudBrand.QUARK, DirectCloudBrand.PAN115 -> SourceConfig(
             authCookie = authCookie.trim(),
             rootFolderId = if (forFolderBrowsing) "0" else selectedFolderId.trim().ifBlank { "0" },
-            basePath = if (forFolderBrowsing) "/" else selectedFolderPath,
+            basePath = if (forFolderBrowsing) "/" else WebDavXmlParser.normalizePath(selectedFolderPath),
+            userAgent = userAgent.trim(),
+            presetTag = selectedBrand.presetTag
+        )
+
+        DirectCloudBrand.BAIDU -> SourceConfig(
+            authCookie = authCookie.trim(),
+            accessToken = accessToken.trim(),
+            rootFolderId = if (forFolderBrowsing) "/" else WebDavXmlParser.normalizePath(selectedFolderPath),
+            basePath = if (forFolderBrowsing) "/" else WebDavXmlParser.normalizePath(selectedFolderPath),
             userAgent = userAgent.trim(),
             presetTag = selectedBrand.presetTag
         )
@@ -752,7 +1024,7 @@ private fun DirectCloudSourceScreen(
             refreshToken = refreshToken.trim(),
             driveId = effectiveAliyunDriveId,
             rootFolderId = if (forFolderBrowsing) "root" else selectedFolderId.trim().ifBlank { "root" },
-            basePath = if (forFolderBrowsing) "/" else selectedFolderPath,
+            basePath = if (forFolderBrowsing) "/" else WebDavXmlParser.normalizePath(selectedFolderPath),
             userAgent = userAgent.trim(),
             presetTag = if (aliyunDriveSpaceIdx == 0) "ALIYUN_RESOURCE" else "ALIYUN_BACKUP"
         )
@@ -763,7 +1035,7 @@ private fun DirectCloudSourceScreen(
             } else {
                 appendEncodedWebDavSubpath(webDavEndpoint, selectedFolderPath)
             },
-            basePath = "/",
+            basePath = if (forFolderBrowsing) "/" else WebDavXmlParser.normalizePath(selectedFolderPath),
             username = username.trim(),
             password = password,
             presetTag = selectedBrand.presetTag
@@ -772,6 +1044,7 @@ private fun DirectCloudSourceScreen(
 
     val hasValidAuth = when (selectedBrand) {
         DirectCloudBrand.QUARK, DirectCloudBrand.PAN115 -> authCookie.isNotBlank()
+        DirectCloudBrand.BAIDU -> authCookie.isNotBlank() || accessToken.isNotBlank()
         DirectCloudBrand.ALIYUN -> refreshToken.isNotBlank() || accessToken.isNotBlank()
         DirectCloudBrand.PAN123, DirectCloudBrand.PIKPAK, DirectCloudBrand.JIANGUOYUN ->
             webDavEndpoint.isNotBlank() && username.isNotBlank() && password.isNotBlank()
@@ -779,7 +1052,7 @@ private fun DirectCloudSourceScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         LumoSubpageHeader(
-            title = "直连商业网盘",
+            title = "添加${selectedBrand.title}",
             onBack = onBack,
             trailing = {
                 LumoPrimaryCapsuleButton(
@@ -787,11 +1060,7 @@ private fun DirectCloudSourceScreen(
                     enabled = hasValidAuth,
                     onClick = {
                         val finalName = name.trim().ifBlank {
-                            if (selectedFolderPath != "/") {
-                                "${selectedBrand.title} · ${selectedFolderPath.substringAfterLast('/')}"
-                            } else {
-                                selectedBrand.title
-                            }
+                            buildAdditionalFolderSourceName(selectedBrand, selectedFolderPath, "")
                         }
                         onSave(finalName, selectedBrand.sourceType, buildConfig(forFolderBrowsing = false))
                     }
@@ -807,53 +1076,29 @@ private fun DirectCloudSourceScreen(
             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            item { GroupedSectionHeader("选择网盘服务商（零 NAS · 零 Docker 原画直连）") }
-
-            // 3x2 Brand Selector Grid
+            // Brand header banner
             item {
-                val rows = DirectCloudBrand.entries.chunked(3)
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    rows.forEach { rowBrands ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            rowBrands.forEach { brand ->
-                                val selected = brand == selectedBrand
-                                Surface(
-                                    onClick = { switchBrand(brand) },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = if (selected) ext.tintedBg else ext.card,
-                                    border = BorderStroke(
-                                        width = if (selected) 1.4.dp else 1.dp,
-                                        color = if (selected) ext.accent else ext.cardBorder
-                                    )
-                                ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 10.dp, vertical = 10.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally
-                                    ) {
-                                        Text(
-                                            text = brand.title,
-                                            color = if (selected) ext.iconAccent else ext.textPrimary,
-                                            fontSize = 13.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Spacer(Modifier.height(2.dp))
-                                        Text(
-                                            text = brand.badge,
-                                            color = if (selected) ext.iconAccent.copy(alpha = 0.85f) else ext.textSecondary,
-                                            fontSize = 10.5.sp,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                            }
+                GroupedCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StorageBrandBadge(kind = selectedBrand.badgeKind(), size = 34.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = selectedBrand.title,
+                                color = ext.textPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${selectedBrand.badge} · 零 NAS / 零 Docker 原画直连",
+                                color = ext.textSecondary,
+                                fontSize = 12.sp
+                            )
                         }
                     }
                 }
@@ -867,9 +1112,9 @@ private fun DirectCloudSourceScreen(
                             SettingsArrowRow(
                                 title = "一键内置扫码 / 网页登录",
                                 subtitle = if (selectedBrand == DirectCloudBrand.QUARK) {
-                                    "支持夸克 App 扫码或短信验证，登录完成自动提取凭证"
+                                    "已解锁二维码放大，支持夸克 App 扫码或短信登录，登录后自动弹出文件夹选择"
                                 } else {
-                                    "支持 115 App 扫码或账号登录，登录完成自动提取凭证"
+                                    "支持 115 App 扫码或账号登录，登录完成自动弹出文件夹选择"
                                 },
                                 trailingValue = if (authCookie.isNotBlank()) "已登录 ✓" else "立即登录",
                                 accentTrailing = true,
@@ -892,7 +1137,7 @@ private fun DirectCloudSourceScreen(
                                         authCookie = it
                                         testMessage = null
                                     },
-                                    placeholder = if (selectedBrand == DirectCloudBrand.QUARK) "含 __puus=... 的完整 Cookie" else "含 UID=...; CID=...; SEID=..."
+                                    placeholder = if (selectedBrand == DirectCloudBrand.QUARK) "含 __pus / __puus 的完整 Cookie" else "含 UID=...; CID=...; SEID=..."
                                 )
                                 GroupedHairline()
                                 GroupedFormInputRow(
@@ -906,13 +1151,69 @@ private fun DirectCloudSourceScreen(
                     }
                 }
 
+                DirectCloudBrand.BAIDU -> {
+                    item { GroupedSectionHeader("百度网盘账号授权") }
+                    item {
+                        GroupedCard {
+                            SettingsArrowRow(
+                                title = "一键内置扫码 / 网页登录",
+                                subtitle = "支持百度网盘 App 扫码、短信或密码登录，登录完成自动选择挂载目录",
+                                trailingValue = if (authCookie.isNotBlank() || accessToken.isNotBlank()) "已登录 ✓" else "立即登录",
+                                accentTrailing = true,
+                                onClick = { showWebLoginDialog = true }
+                            )
+                            GroupedHairline()
+                            SettingsArrowRow(
+                                title = if (showManualCredentialFields) "收起手动填写凭证" else "手动粘贴 Cookie / Access Token（备选）",
+                                subtitle = "支持 BDUSS+STOKEN 或开放平台 access_token",
+                                showChevron = false,
+                                trailingValue = if (showManualCredentialFields) "收起" else "展开",
+                                onClick = { showManualCredentialFields = !showManualCredentialFields }
+                            )
+                            if (showManualCredentialFields) {
+                                GroupedHairline()
+                                GroupedFormInputRow(
+                                    label = "Cookie",
+                                    value = authCookie,
+                                    onValueChange = {
+                                        authCookie = it
+                                        testMessage = null
+                                    },
+                                    placeholder = "含 BDUSS=...; STOKEN=... 的网页 Cookie"
+                                )
+                                GroupedHairline()
+                                GroupedFormInputRow(
+                                    label = "AccessToken",
+                                    value = accessToken,
+                                    onValueChange = {
+                                        accessToken = it.trim()
+                                        testMessage = null
+                                    },
+                                    placeholder = "可选：百度开放平台 access_token"
+                                )
+                                GroupedHairline()
+                                GroupedFormInputRow(
+                                    label = "挂载路径",
+                                    value = selectedFolderPath,
+                                    onValueChange = {
+                                        val norm = if (it.startsWith("/")) it else "/$it"
+                                        selectedFolderPath = norm
+                                        selectedFolderId = norm
+                                    },
+                                    placeholder = "默认 /（如 /电影 或 /动漫）"
+                                )
+                            }
+                        }
+                    }
+                }
+
                 DirectCloudBrand.ALIYUN -> {
                     item { GroupedSectionHeader("账号授权与空间") }
                     item {
                         GroupedCard {
                             SettingsArrowRow(
                                 title = "一键内置网页登录（自动提取 Token）",
-                                subtitle = "支持阿里云盘扫码或短信登录，无需手动抓包复制 Token",
+                                subtitle = "支持阿里云盘扫码或短信登录，登录后自动选择挂载目录",
                                 trailingValue = when {
                                     nickName.isNotBlank() -> "$nickName ✓"
                                     refreshToken.isNotBlank() || accessToken.isNotBlank() -> "已授权 ✓"
@@ -1028,18 +1329,22 @@ private fun DirectCloudSourceScreen(
                     SettingsArrowRow(
                         title = "可视化选择影视目录",
                         subtitle = if (hasValidAuth) {
-                            "推荐：仅挂载存放电影/剧集的专用文件夹（如 /影视/4K电影）"
+                            "推荐：点进存放电影/番剧的专属子文件夹（后续可随时追加其他文件夹）"
+                        } else if (selectedBrand.sourceType.isCloudDrive) {
+                            "点击可直接启动${selectedBrand.title}登录，登录完成后自动打开目录浏览器"
                         } else {
-                            "请先完成上方账号登录或填写凭证后再浏览网盘目录"
+                            "请先填写上方账号与应用密码后再浏览网盘目录"
                         },
-                        trailingValue = selectedFolderPath,
-                        accentTrailing = selectedFolderPath != "/",
+                        trailingValue = if (hasValidAuth) selectedFolderPath else "先登录再选",
+                        accentTrailing = true,
                         onClick = {
                             if (hasValidAuth) {
                                 showFolderPickerDialog = true
+                            } else if (selectedBrand.sourceType.isCloudDrive) {
+                                showWebLoginDialog = true
                             } else {
                                 testSuccess = false
-                                testMessage = "请先完成账号登录或填写密码，再点选网盘文件夹"
+                                testMessage = "请先填写账号与应用密码，再点选网盘文件夹"
                             }
                         }
                     )
@@ -1104,7 +1409,7 @@ private fun DirectCloudSourceScreen(
 
             item {
                 Text(
-                    text = "隐私与防风控说明：登录凭证仅加密保存在您的本机设备，不经过任何第三方中转服务器；目录扫描内置自适应限频保护，起播时实时换取高码率原画 CDN 直链。",
+                    text = "隐私与多目录说明：登录凭证仅加密保存在本机设备；添加完第一个文件夹后，再次进入「添加来源 → ${selectedBrand.title}」即可免重复登录直接追加其他文件夹。",
                     color = ext.textSecondary,
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
@@ -1128,17 +1433,13 @@ private fun DirectCloudSourceScreen(
                 if (res.userAgent.isNotBlank()) userAgent = res.userAgent
                 if (res.nickName.isNotBlank()) nickName = res.nickName
                 testSuccess = true
-                testMessage = "${selectedBrand.title}登录成功，现在可点击「可视化选择影视目录」挑选要挂载的文件夹！"
+                testMessage = "${selectedBrand.title}登录成功！请选择要挂载的网盘文件夹（或直接挂载根目录）"
+                showFolderPickerDialog = true
             }
         )
     }
 
     if (showFolderPickerDialog) {
-        val rootId = when (selectedBrand.sourceType) {
-            SourceType.QUARK, SourceType.PAN115 -> "0"
-            SourceType.ALIYUN -> "root"
-            else -> "/"
-        }
         val browseCfg = remember(
             selectedBrand,
             authCookie,
@@ -1154,8 +1455,10 @@ private fun DirectCloudSourceScreen(
         }
         CloudFolderPickerDialog(
             title = "选择${selectedBrand.title}影视目录",
-            rootFolderId = rootId,
+            rootFolderId = selectedBrand.rootFolderId(),
             rootDisplayName = "${selectedBrand.title}根目录",
+            mountedFolderIds = mountedFolderIds,
+            mountedFolderPaths = mountedFolderPaths,
             listFolders = { folderId, path ->
                 onListCloudFolders(selectedBrand.sourceType, browseCfg, folderId, path)
             },
@@ -1163,9 +1466,7 @@ private fun DirectCloudSourceScreen(
                 showFolderPickerDialog = false
                 selectedFolderId = folderId
                 selectedFolderPath = path
-                if (path != "/" && (name.isBlank() || name == selectedBrand.title || name.startsWith("${selectedBrand.title} · "))) {
-                    name = "${selectedBrand.title} · $displayName"
-                }
+                name = buildAdditionalFolderSourceName(selectedBrand, path, displayName)
             },
             onDismiss = { showFolderPickerDialog = false }
         )
@@ -1174,55 +1475,63 @@ private fun DirectCloudSourceScreen(
 
 @Composable
 private fun NetworkSourceFormScreen(
-    kind: QuickAddKind,
+    preset: NetworkStoragePreset,
     onBack: () -> Unit,
     onTestConnection: suspend (SourceType, SourceConfig) -> Result<String>,
-    onListCloudFolders: suspend (SourceType, SourceConfig, String, String) -> Result<List<CloudFolderEntry>> = { _, _, _, _ ->
-        Result.success(emptyList())
+    onListCloudFolders: suspend (SourceType, SourceConfig, String, String) -> Result<CloudFolderListing> = { _, _, _, _ ->
+        Result.success(CloudFolderListing(emptyList()))
     },
     onSave: (String, SourceType, SourceConfig) -> Unit
 ) {
     val ext = LocalCineVaultColors.current
     val scope = rememberCoroutineScope()
 
-    // NAS tile supports SMB / Emby / Jellyfin seamlessly via Lumo segmented pill
-    var nasProtocolIdx by remember { mutableStateOf(0) } // 0=SMB, 1=Emby, 2=Jellyfin
-    var cloudPresetIdx by remember { mutableStateOf(0) } // 0=OpenList/AList, 1=CloudDrive2, 2=标准WebDAV
+    // WebDAV supports Standard / OpenList / CloudDrive2 quick templates; Synology supports WebDAV / SMB toggle
+    var webDavPresetIdx by remember(preset) { mutableStateOf(0) } // 0=标准WebDAV, 1=OpenList, 2=CD2
+    var synologyProtoIdx by remember(preset) { mutableStateOf(0) } // 0=WebDAV(5006), 1=SMB(445)
 
-    val sourceType = when (kind) {
-        QuickAddKind.NAS_AND_SERVER -> when (nasProtocolIdx) {
-            1 -> SourceType.EMBY
-            2 -> SourceType.JELLYFIN
-            else -> SourceType.SMB
-        }
-        QuickAddKind.CLOUD_OPENLIST, QuickAddKind.WEBDAV, QuickAddKind.DIRECT_CLOUD -> SourceType.WEBDAV
-        QuickAddKind.LOCAL -> SourceType.LOCAL_SAF
+    val sourceType = when (preset) {
+        NetworkStoragePreset.SMB -> SourceType.SMB
+        NetworkStoragePreset.WEBDAV -> SourceType.WEBDAV
+        NetworkStoragePreset.SYNOLOGY -> if (synologyProtoIdx == 1) SourceType.SMB else SourceType.WEBDAV
+        NetworkStoragePreset.EMBY -> SourceType.EMBY
+        NetworkStoragePreset.JELLYFIN -> SourceType.JELLYFIN
     }
 
-    val pageTitle = when (kind) {
-        QuickAddKind.CLOUD_OPENLIST -> "网盘网关 / WebDAV"
-        QuickAddKind.NAS_AND_SERVER -> "添加 NAS / 服务器"
-        QuickAddKind.WEBDAV, QuickAddKind.DIRECT_CLOUD -> "添加 WebDAV"
-        QuickAddKind.LOCAL -> "本地目录"
+    var name by remember(preset) {
+        mutableStateOf(
+            when (preset) {
+                NetworkStoragePreset.SYNOLOGY -> "群晖 NAS"
+                NetworkStoragePreset.WEBDAV -> "WebDAV"
+                NetworkStoragePreset.EMBY -> "Emby"
+                NetworkStoragePreset.JELLYFIN -> "Jellyfin"
+                NetworkStoragePreset.SMB -> ""
+            }
+        )
     }
-
-    var name by remember(kind) { mutableStateOf(if (kind == QuickAddKind.CLOUD_OPENLIST) "OpenList 网盘" else "") }
-    var host by remember { mutableStateOf("") }
-    var port by remember(kind) { mutableStateOf(if (kind == QuickAddKind.NAS_AND_SERVER) "445" else "5244") }
-    var shareName by remember { mutableStateOf("") }
-    var basePath by remember(kind) { mutableStateOf(if (kind == QuickAddKind.CLOUD_OPENLIST) "/dav" else "/") }
-    var baseUrl by remember(kind) {
-        mutableStateOf(if (kind == QuickAddKind.CLOUD_OPENLIST) "http://192.168.1.10:5244/dav" else "")
+    var host by remember(preset) { mutableStateOf("") }
+    var port by remember(preset) { mutableStateOf("445") }
+    var shareName by remember(preset) { mutableStateOf("") }
+    var basePath by remember(preset) { mutableStateOf("/") }
+    var baseUrl by remember(preset) {
+        mutableStateOf(
+            when (preset) {
+                NetworkStoragePreset.SYNOLOGY -> "https://192.168.1.10:5006/"
+                NetworkStoragePreset.WEBDAV -> "https://nas:5006/dav"
+                NetworkStoragePreset.EMBY, NetworkStoragePreset.JELLYFIN -> "http://192.168.1.10:8096"
+                NetworkStoragePreset.SMB -> ""
+            }
+        )
     }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var domain by remember { mutableStateOf("") }
-    var ignoreSslErrors by remember { mutableStateOf(false) }
-    var showWebDavFolderPicker by remember { mutableStateOf(false) }
+    var username by remember(preset) { mutableStateOf("") }
+    var password by remember(preset) { mutableStateOf("") }
+    var domain by remember(preset) { mutableStateOf("") }
+    var ignoreSslErrors by remember(preset) { mutableStateOf(preset == NetworkStoragePreset.SYNOLOGY) }
+    var showWebDavFolderPicker by remember(preset) { mutableStateOf(false) }
 
-    var testing by remember { mutableStateOf(false) }
-    var testMessage by remember { mutableStateOf<String?>(null) }
-    var testSuccess by remember { mutableStateOf<Boolean?>(null) }
+    var testing by remember(preset) { mutableStateOf(false) }
+    var testMessage by remember(preset) { mutableStateOf<String?>(null) }
+    var testSuccess by remember(preset) { mutableStateOf<Boolean?>(null) }
 
     fun buildConfig(): SourceConfig = SourceConfig(
         host = host.trim(),
@@ -1235,8 +1544,9 @@ private fun NetworkSourceFormScreen(
         domain = domain.trim(),
         ignoreSslErrors = ignoreSslErrors,
         presetTag = when {
-            kind == QuickAddKind.CLOUD_OPENLIST && cloudPresetIdx == 0 -> "OPENLIST"
-            kind == QuickAddKind.CLOUD_OPENLIST && cloudPresetIdx == 1 -> "CLOUDDRIVE2"
+            preset == NetworkStoragePreset.SYNOLOGY -> "SYNOLOGY"
+            preset == NetworkStoragePreset.WEBDAV && webDavPresetIdx == 1 -> "OPENLIST"
+            preset == NetworkStoragePreset.WEBDAV && webDavPresetIdx == 2 -> "CLOUDDRIVE2"
             else -> sourceType.name
         }
     )
@@ -1249,7 +1559,7 @@ private fun NetworkSourceFormScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         LumoSubpageHeader(
-            title = pageTitle,
+            title = "添加 ${preset.title}",
             onBack = onBack,
             trailing = {
                 LumoPrimaryCapsuleButton(
@@ -1274,7 +1584,7 @@ private fun NetworkSourceFormScreen(
             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (kind == QuickAddKind.CLOUD_OPENLIST) {
+            if (preset == NetworkStoragePreset.WEBDAV) {
                 item {
                     GroupedCard {
                         Row(
@@ -1283,23 +1593,23 @@ private fun NetworkSourceFormScreen(
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("网盘网关", color = ext.textPrimary, fontSize = 14.5.sp, modifier = Modifier.weight(1f))
+                            Text("快捷预设", color = ext.textPrimary, fontSize = 14.5.sp, modifier = Modifier.weight(1f))
                             LumoInlineSegmentedPill(
-                                options = listOf("OpenList", "CD2", "WebDAV"),
-                                selectedIndex = cloudPresetIdx,
+                                options = listOf("WebDAV", "OpenList", "CD2"),
+                                selectedIndex = webDavPresetIdx,
                                 onSelect = { idx ->
-                                    cloudPresetIdx = idx
+                                    webDavPresetIdx = idx
                                     testMessage = null
                                     baseUrl = when (idx) {
-                                        0 -> "http://192.168.1.10:5244/dav"
-                                        1 -> "http://192.168.1.10:19798/dav"
+                                        1 -> "http://192.168.1.10:5244/dav"
+                                        2 -> "http://192.168.1.10:19798/dav"
                                         else -> "https://nas:5006/dav"
                                     }
-                                    if (name.isBlank() || name in setOf("我的网盘", "OpenList 网盘", "CloudDrive2", "WebDAV 网盘")) {
+                                    if (name.isBlank() || name in setOf("WebDAV", "OpenList 网盘", "CloudDrive2")) {
                                         name = when (idx) {
-                                            0 -> "OpenList 网盘"
-                                            1 -> "CloudDrive2"
-                                            else -> "WebDAV 网盘"
+                                            1 -> "OpenList 网盘"
+                                            2 -> "CloudDrive2"
+                                            else -> "WebDAV"
                                         }
                                     }
                                 }
@@ -1309,7 +1619,7 @@ private fun NetworkSourceFormScreen(
                 }
             }
 
-            if (kind == QuickAddKind.NAS_AND_SERVER) {
+            if (preset == NetworkStoragePreset.SYNOLOGY) {
                 item {
                     GroupedCard {
                         Row(
@@ -1318,12 +1628,12 @@ private fun NetworkSourceFormScreen(
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("连接协议", color = ext.textPrimary, fontSize = 14.5.sp, modifier = Modifier.weight(1f))
+                            Text("群晖连接协议", color = ext.textPrimary, fontSize = 14.5.sp, modifier = Modifier.weight(1f))
                             LumoInlineSegmentedPill(
-                                options = listOf("SMB", "Emby", "Jellyfin"),
-                                selectedIndex = nasProtocolIdx,
-                                onSelect = {
-                                    nasProtocolIdx = it
+                                options = listOf("WebDAV", "SMB"),
+                                selectedIndex = synologyProtoIdx,
+                                onSelect = { idx ->
+                                    synologyProtoIdx = idx
                                     testMessage = null
                                 }
                             )
@@ -1343,14 +1653,14 @@ private fun NetworkSourceFormScreen(
                             SourceType.SMB -> "如 家庭 NAS"
                             SourceType.EMBY -> "如 家庭 Emby"
                             SourceType.JELLYFIN -> "如 Jellyfin 影库"
-                            else -> "如 OpenList 网盘 / 群晖"
+                            else -> "如 群晖 / OpenList"
                         }
                     )
                     GroupedHairline()
                     if (sourceType == SourceType.SMB) {
                         GroupedFormInputRow(label = "主机地址", value = host, onValueChange = { host = it }, placeholder = "如 192.168.1.8")
                         GroupedHairline()
-                        GroupedFormInputRow(label = "共享目录", value = shareName, onValueChange = { shareName = it }, placeholder = "如 Movies 或 Video")
+                        GroupedFormInputRow(label = "共享目录", value = shareName, onValueChange = { shareName = it }, placeholder = "如 Movies 或 video")
                         GroupedHairline()
                         GroupedFormInputRow(label = "端口", value = port, onValueChange = { port = it.filter(Char::isDigit) }, placeholder = "默认 445")
                         GroupedHairline()
@@ -1362,7 +1672,7 @@ private fun NetworkSourceFormScreen(
                             onValueChange = { baseUrl = it },
                             placeholder = when (sourceType) {
                                 SourceType.EMBY, SourceType.JELLYFIN -> "http://192.168.1.8:8096"
-                                else -> if (kind == QuickAddKind.CLOUD_OPENLIST) "http://ip:5244/dav" else "https://nas:5006/dav"
+                                else -> "https://192.168.1.10:5006/"
                             }
                         )
                         if (sourceType == SourceType.WEBDAV && baseUrl.isNotBlank()) {
@@ -1458,17 +1768,6 @@ private fun NetworkSourceFormScreen(
                     }
                 }
             }
-
-            if (kind == QuickAddKind.CLOUD_OPENLIST) {
-                item {
-                    Text(
-                        text = "提示：已部署 OpenList / AList / CloudDrive2 的局域网用户可通过此项接入，自动跟随多跳 302 直链播放。",
-                        color = ext.textSecondary,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
-                    )
-                }
-            }
         }
     }
 
@@ -1485,7 +1784,7 @@ private fun NetworkSourceFormScreen(
                 showWebDavFolderPicker = false
                 if (path != "/") {
                     baseUrl = appendEncodedWebDavSubpath(baseUrl, path)
-                    if (name.isBlank() || name in setOf("OpenList 网盘", "CloudDrive2", "WebDAV 网盘", "我的网盘")) {
+                    if (name.isBlank() || name in setOf("OpenList 网盘", "CloudDrive2", "WebDAV", "群晖 NAS")) {
                         name = "$name · $displayName"
                     }
                 }
@@ -1502,6 +1801,10 @@ private fun DirectoryBrowserView(
     bottomContentPadding: Dp,
     onBack: () -> Unit,
     onListDirectory: suspend (MediaSourceEntity, String) -> Result<List<VfsFile>>,
+    onListCloudFolders: suspend (SourceType, SourceConfig, String, String) -> Result<CloudFolderListing> = { _, _, _, _ ->
+        Result.success(CloudFolderListing(emptyList()))
+    },
+    onUpdateSourceConfig: (String, SourceConfig, Boolean) -> Unit = { _, _, _ -> },
     onRenameFile: suspend (MediaSourceEntity, String, String) -> Result<String>,
     onPlayFile: (VfsFile) -> Unit,
     onScanSource: () -> Unit,
@@ -1510,25 +1813,33 @@ private fun DirectoryBrowserView(
 ) {
     val ext = LocalCineVaultColors.current
     val scope = rememberCoroutineScope()
+    val json = remember { Json { ignoreUnknownKeys = true } }
     val sourceType = SourceType.fromString(source.type)
+    val parsedConfig = remember(source.configJson) {
+        runCatching { json.decodeFromString<SourceConfig>(source.configJson) }.getOrDefault(SourceConfig())
+    }
     var currentPath by remember(source.id) { mutableStateOf("/") }
     var files by remember(source.id) { mutableStateOf<List<VfsFile>>(emptyList()) }
     var loading by remember(source.id) { mutableStateOf(false) }
     var errorMsg by remember(source.id) { mutableStateOf<String?>(null) }
     var showBatchRename by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showCloudFolderPicker by remember { mutableStateOf(false) }
+    var showCloudRelogin by remember { mutableStateOf(false) }
 
     val supportsDirBrowsing = sourceType in setOf(
         SourceType.LOCAL_SAF,
         SourceType.LOCAL_FILES,
         SourceType.LOCAL_MEDIASTORE,
         SourceType.QUARK,
+        SourceType.BAIDU,
         SourceType.PAN115,
         SourceType.ALIYUN,
         SourceType.SMB,
         SourceType.WEBDAV
     )
     val supportsRename = sourceType in setOf(SourceType.LOCAL_SAF, SourceType.SMB, SourceType.WEBDAV)
+    val supportsFolderMountPick = sourceType.isCloudDrive || sourceType == SourceType.WEBDAV
 
     fun refreshDir(path: String) {
         if (!supportsDirBrowsing) return
@@ -1542,7 +1853,7 @@ private fun DirectoryBrowserView(
         }
     }
 
-    LaunchedEffect(source.id, currentPath) {
+    LaunchedEffect(source.id, source.configJson, currentPath) {
         if (supportsDirBrowsing) refreshDir(currentPath)
     }
 
@@ -1577,8 +1888,13 @@ private fun DirectoryBrowserView(
         )
 
         if (supportsDirBrowsing) {
+            val mountedLabel = if (sourceType.isCloudDrive) {
+                "挂载 ${parsedConfig.basePath.ifBlank { "/" }} · 当前 $currentPath"
+            } else {
+                "${sourceType.label} · $currentPath"
+            }
             Text(
-                text = "${sourceType.label} · $currentPath",
+                text = mountedLabel,
                 color = ext.textSecondary,
                 fontSize = 12.sp,
                 maxLines = 1,
@@ -1630,7 +1946,16 @@ private fun DirectoryBrowserView(
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("无法访问目录", color = MaterialTheme.colorScheme.error, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                     Text(errorMsg!!, color = ext.textSecondary, fontSize = 13.sp)
-                    GlassPillButton(text = "重试", accentText = true, onClick = { refreshDir(currentPath) })
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (sourceType.isCloudDrive) {
+                            GlassPillButton(
+                                text = "重新登录",
+                                accentText = true,
+                                onClick = { showCloudRelogin = true }
+                            )
+                        }
+                        GlassPillButton(text = "重试", accentText = true, onClick = { refreshDir(currentPath) })
+                    }
                 }
             }
         } else {
@@ -1646,6 +1971,26 @@ private fun DirectoryBrowserView(
                             checked = source.enabled,
                             onCheckedChange = onToggleEnabled
                         )
+                        if (supportsFolderMountPick) {
+                            GroupedHairline()
+                            SettingsArrowRow(
+                                title = "切换当前挂载目录",
+                                subtitle = "修改此条来源扫描的文件夹（如需保留原目录并新增，请回上一页点「添加文件夹」）",
+                                trailingValue = parsedConfig.basePath.ifBlank { "/" },
+                                accentTrailing = true,
+                                onClick = { showCloudFolderPicker = true }
+                            )
+                        }
+                        if (sourceType.isCloudDrive) {
+                            GroupedHairline()
+                            SettingsArrowRow(
+                                title = "更新登录凭证",
+                                subtitle = "Cookie 或 Token 过期时重新扫码刷新，同账号全部文件夹同步生效",
+                                trailingValue = "重新登录",
+                                accentTrailing = true,
+                                onClick = { showCloudRelogin = true }
+                            )
+                        }
                     }
                 }
                 item {
@@ -1718,11 +2063,78 @@ private fun DirectoryBrowserView(
         }
     }
 
+    if (showCloudRelogin && sourceType.isCloudDrive) {
+        CloudWebLoginDialog(
+            sourceType = sourceType,
+            onDismiss = { showCloudRelogin = false },
+            onLoginSuccess = { res ->
+                showCloudRelogin = false
+                val updatedCfg = parsedConfig.copy(
+                    authCookie = res.cookie.ifBlank { parsedConfig.authCookie },
+                    accessToken = res.accessToken.ifBlank { parsedConfig.accessToken },
+                    refreshToken = res.refreshToken.ifBlank { parsedConfig.refreshToken },
+                    driveId = when {
+                        sourceType != SourceType.ALIYUN -> parsedConfig.driveId
+                        parsedConfig.presetTag == "ALIYUN_BACKUP" ->
+                            res.defaultDriveId.ifBlank { res.resourceDriveId }.ifBlank { parsedConfig.driveId }
+                        else ->
+                            res.resourceDriveId.ifBlank { res.defaultDriveId }.ifBlank { parsedConfig.driveId }
+                    },
+                    userAgent = res.userAgent.ifBlank { parsedConfig.userAgent }
+                )
+                onUpdateSourceConfig(source.name, updatedCfg, false)
+            }
+        )
+    }
+
+    if (showCloudFolderPicker && supportsFolderMountPick) {
+        val cloudBrand = DirectCloudBrand.fromSource(source, parsedConfig)
+        val rootId = cloudBrand?.rootFolderId() ?: "/"
+        val browseCfg = remember(parsedConfig, sourceType, cloudBrand) {
+            if (cloudBrand != null) {
+                buildCloudRootBrowsingConfig(parsedConfig, cloudBrand)
+            } else {
+                parsedConfig
+            }
+        }
+        CloudFolderPickerDialog(
+            title = "切换${sourceType.label}挂载目录",
+            rootFolderId = rootId,
+            rootDisplayName = "${sourceType.label}根目录",
+            listFolders = { folderId, path ->
+                onListCloudFolders(sourceType, browseCfg, folderId, path)
+            },
+            onSelectFolder = { folderId, path, displayName ->
+                showCloudFolderPicker = false
+                val updatedCfg = if (cloudBrand != null) {
+                    buildAdditionalCloudFolderConfig(parsedConfig, cloudBrand, folderId, path)
+                } else if (sourceType == SourceType.WEBDAV && path != "/") {
+                    parsedConfig.copy(
+                        baseUrl = appendEncodedWebDavSubpath(parsedConfig.baseUrl, path),
+                        basePath = WebDavXmlParser.normalizePath(path)
+                    )
+                } else {
+                    parsedConfig
+                }
+                val newName = if (cloudBrand != null &&
+                    (source.name == cloudBrand.title || source.name.startsWith("${cloudBrand.title} · "))
+                ) {
+                    buildAdditionalFolderSourceName(cloudBrand, path, displayName)
+                } else {
+                    source.name
+                }
+                currentPath = "/"
+                onUpdateSourceConfig(newName, updatedCfg, true)
+            },
+            onDismiss = { showCloudFolderPicker = false }
+        )
+    }
+
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("移除视频来源？") },
-            text = { Text("移除「${source.name}」将同时清理该来源在片库中的索引记录（不会删除您的原始视频文件）。") },
+            text = { Text("移除「${source.name}」将同时清理该文件夹在片库中的索引记录（不会删除网盘原文件，也不会影响同一网盘的其他已添加文件夹）。") },
             confirmButton = {
                 Button(onClick = { showDeleteConfirm = false; onDeleteSource() }) { Text("移除") }
             },

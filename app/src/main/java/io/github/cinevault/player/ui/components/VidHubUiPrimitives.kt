@@ -103,9 +103,9 @@ import kotlin.math.sin
 @Composable
 fun LumoBrandLogo(
     modifier: Modifier = Modifier,
-    textSizeSp: Float = 20f
+    textSizeSp: Float = 20f,
+    textColor: Color = LocalCineVaultColors.current.textPrimary
 ) {
-    val ext = LocalCineVaultColors.current
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
@@ -118,7 +118,7 @@ fun LumoBrandLogo(
         )
         Text(
             text = "Lumo",
-            color = ext.textPrimary,
+            color = textColor,
             fontSize = textSizeSp.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = (-0.4).sp

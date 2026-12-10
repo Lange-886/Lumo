@@ -42,7 +42,9 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.outlined.Flag
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Flag
@@ -50,6 +52,7 @@ import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Timer
@@ -113,7 +116,10 @@ import io.github.cinevault.player.data.scraper.DetailedVideoParams
 import io.github.cinevault.player.data.scraper.MediaCategoryClassifier
 import io.github.cinevault.player.data.scraper.MediaFilenameParser
 import io.github.cinevault.player.data.scraper.TmdbCandidate
+import io.github.cinevault.player.data.scraper.TmdbEpisodeInfo
+import io.github.cinevault.player.data.scraper.TmdbSeasonSummary
 import io.github.cinevault.player.data.scraper.VideoTechInspector
+import io.github.cinevault.player.data.scraper.sanitizeStillUrl
 import io.github.cinevault.player.player.ActiveEngineType
 import io.github.cinevault.player.player.formatDuration
 import io.github.cinevault.player.ui.components.CinemaArtwork
@@ -128,7 +134,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
-private data class AmbientPaletteResult(
+internal data class AmbientPaletteResult(
     val ambientColor: Color,
     val isLightTop: Boolean
 )
@@ -160,8 +166,20 @@ fun MediaDetailScreen(
     onToggleMediaType: () -> Unit = {},
     onSelectMediaType: ((MediaType) -> Unit)? = null,
     onLightStatusBarChanged: (Boolean) -> Unit = {},
+    onEnrichSeasonEpisodes: suspend (mediaItemId: String, seasonNumber: Int) -> Unit = { _, _ -> },
     onSearchTmdb: suspend (String) -> List<TmdbCandidate>,
-    onApplyManualMatch: suspend (tmdbId: Int, mediaType: MediaType, queryHint: String) -> Result<MediaItemEntity>
+    onApplyManualMatch: suspend (tmdbId: Int, mediaType: MediaType, queryHint: String) -> Result<MediaItemEntity>,
+    onRenameDisplayOnly: suspend (newTitle: String, newYear: Int?, newType: MediaType?, alsoRematch: Boolean) -> Result<MediaItemEntity> = { _, _, _, _ ->
+        Result.failure(UnsupportedOperationException("不支持修改显示名"))
+    },
+    onFetchCandidateSeasons: suspend (tmdbId: Int, mediaType: MediaType) -> List<TmdbSeasonSummary> = { _, _ -> emptyList() },
+    onFetchCandidateSeasonEpisodes: suspend (tmdbId: Int, seasonNumber: Int) -> List<TmdbEpisodeInfo> = { _, _ -> emptyList() },
+    onApplyManualMatchWithEpisodes: suspend (tmdbId: Int, mediaType: MediaType, queryHint: String, fileEpisodeBindings: Map<String, Pair<Int, Int>>) -> Result<MediaItemEntity> = { id, t, q, _ ->
+        onApplyManualMatch(id, t, q)
+    },
+    onUpdateFileDisplayAndEpisode: suspend (fileId: String, customDisplayTitle: String?, seasonNumber: Int?, episodeNumber: Int?) -> Result<MediaFileEntity> = { _, _, _, _ ->
+        Result.failure(UnsupportedOperationException("不支持修改单集信息"))
+    }
 ) {
     val ext = LocalCineVaultColors.current
     val context = LocalContext.current
@@ -275,7 +293,7 @@ fun MediaDetailScreen(
     }
     var heroFallbackFrameUri by remember(primaryPlayFile?.id, rawHeroUrl) {
         mutableStateOf(
-            primaryPlayFile?.stillUrl?.takeIf { it.isNotBlank() }
+            sanitizeStillUrl(primaryPlayFile?.stillUrl)
                 ?: primaryPlayFile?.id?.let { thumbnailer?.getCachedFrameUri(it) }
         )
     }
@@ -296,10 +314,19 @@ fun MediaDetailScreen(
     var showAllEpisodesSheet by remember { mutableStateOf(false) }
     var showSeasonMenu by remember { mutableStateOf(false) }
     var showMatchDialog by remember { mutableStateOf(false) }
+    var showRenameDisplayDialog by remember { mutableStateOf(false) }
+    var editingFileEpisode by remember { mutableStateOf<MediaFileEntity?>(null) }
     var showSkipIntroDialog by remember { mutableStateOf(false) }
     var showCategoryPickerDialog by remember { mutableStateOf(false) }
     var expandOverview by remember { mutableStateOf(false) }
     var inspectingFile by remember { mutableStateOf<MediaFileEntity?>(null) }
+    var episodeViewOverride by remember(item.id) { mutableStateOf<Boolean?>(null) }
+
+    LaunchedEffect(item.id, selectedSeason, hasTmdbKey, isSeries) {
+        if (isSeries && selectedSeason > 0 && hasTmdbKey) {
+            onEnrichSeasonEpisodes(item.id, selectedSeason)
+        }
+    }
 
     val hPadding = if (isTablet) 32.dp else 18.dp
     val episodeRowState = rememberLazyListState()
@@ -728,7 +755,73 @@ fun MediaDetailScreen(
                             }
                         }
 
-                        Spacer(Modifier.height(20.dp))
+                        Spacer(Modifier.height(14.dp))
+
+                        // Unmatched / Missing-Poster Inline Fallback Card (e.g. obfuscated filenames like LXHZJ)
+                        if (!item.isMatched || item.posterUrl.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = subtleSurface,
+                                border = BorderStroke(0.9.dp, subtleBorder),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = hPadding)
+                                    .padding(bottom = 14.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "识别不准或原文件名是缩写？可直接改显示名或手动选剧集匹配（原始文件不动）",
+                                        color = fgPrimary,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        lineHeight = 17.sp
+                                    )
+                                    primaryPlayFile?.fileName?.takeIf { it.isNotBlank() }?.let { rawName ->
+                                        Text(
+                                            text = "原文件：$rawName",
+                                            color = fgSecondary,
+                                            fontSize = 11.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Surface(
+                                            onClick = { showRenameDisplayDialog = true },
+                                            shape = CircleShape,
+                                            color = fgPrimary.copy(alpha = 0.14f),
+                                            border = BorderStroke(0.8.dp, fgPrimary.copy(alpha = 0.28f))
+                                        ) {
+                                            Text(
+                                                text = "改显示名",
+                                                color = fgPrimary,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                            )
+                                        }
+                                        Surface(
+                                            onClick = { showMatchDialog = true },
+                                            shape = CircleShape,
+                                            color = ext.iconAccent
+                                        ) {
+                                            Text(
+                                                text = "搜索匹配 / 选剧集",
+                                                color = Color.White,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Spacer(Modifier.height(6.dp))
+                        }
                     }
                 }
             }
@@ -802,6 +895,32 @@ fun MediaDetailScreen(
 
                             Spacer(Modifier.weight(1f))
 
+                            val distinctStillCount = remember(visibleFiles, thumbnailer) {
+                                visibleFiles.mapNotNull { f ->
+                                    sanitizeStillUrl(f.stillUrl) ?: thumbnailer?.getCachedFrameUri(f.id)
+                                }.distinct().size
+                            }
+                            val hasUniqueEpisodeVisuals = distinctStillCount >= 2 ||
+                                (visibleFiles.size == 1 && distinctStillCount == 1)
+                            val showLandscapeThumbCards = episodeViewOverride ?: hasUniqueEpisodeVisuals
+
+                            Surface(
+                                onClick = { episodeViewOverride = !showLandscapeThumbCards },
+                                shape = CircleShape,
+                                color = subtleSurface,
+                                border = BorderStroke(0.7.dp, subtleBorder.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = if (showLandscapeThumbCards) "数字集" else "剧照",
+                                    color = fgSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                )
+                            }
+
+                            Spacer(Modifier.width(8.dp))
+
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
@@ -826,30 +945,66 @@ fun MediaDetailScreen(
 
                         Spacer(Modifier.height(12.dp))
 
-                        // Horizontal 16:9 Episode Cards
+                        val distinctStillCountRow = remember(visibleFiles, thumbnailer) {
+                            visibleFiles.mapNotNull { f ->
+                                sanitizeStillUrl(f.stillUrl) ?: thumbnailer?.getCachedFrameUri(f.id)
+                            }.distinct().size
+                        }
+                        val hasUniqueVisualsRow = distinctStillCountRow >= 2 ||
+                            (visibleFiles.size == 1 && distinctStillCountRow == 1)
+                        val showLandscapeRow = episodeViewOverride ?: hasUniqueVisualsRow
+
+                        // Horizontal Episode Strip: 16:9 stills when distinct visuals exist, else clean compact numbered cards
                         LazyRow(
                             state = episodeRowState,
                             contentPadding = PaddingValues(horizontal = hPadding),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            horizontalArrangement = Arrangement.spacedBy(if (showLandscapeRow) 12.dp else 10.dp)
                         ) {
                             itemsIndexed(visibleFiles, key = { _, f -> f.id }) { idx, file ->
                                 val prog = progressMap[file.id]
                                 val epTitle = remember(file, isSeries, idx) {
                                     formatVidHubEpisodeCardTitle(file, isSeries, idx)
                                 }
-                                VidHubEpisodeLandscapeCard(
-                                    file = file,
-                                    backdropFallback = item.backdropUrl,
-                                    title = epTitle,
-                                    progress = prog,
-                                    isCurrentActive = file.id == activeProgressFile?.id,
-                                    fgPrimary = fgPrimary,
-                                    fgSecondary = fgSecondary,
-                                    subtleBorder = subtleBorder,
-                                    cardWidth = if (isTablet) 236.dp else 206.dp,
-                                    onClick = { onPlayFile(file.id, item.id, null) }
-                                )
+                                if (showLandscapeRow) {
+                                    VidHubEpisodeLandscapeCard(
+                                        file = file,
+                                        backdropFallback = item.backdropUrl,
+                                        posterFallback = item.posterUrl,
+                                        title = epTitle,
+                                        progress = prog,
+                                        isCurrentActive = file.id == activeProgressFile?.id,
+                                        fgPrimary = fgPrimary,
+                                        fgSecondary = fgSecondary,
+                                        subtleBorder = subtleBorder,
+                                        cardWidth = if (isTablet) 236.dp else 206.dp,
+                                        onClick = { onPlayFile(file.id, item.id, null) }
+                                    )
+                                } else {
+                                    VidHubEpisodeCompactCard(
+                                        file = file,
+                                        index = idx,
+                                        title = epTitle,
+                                        progress = prog,
+                                        isCurrentActive = file.id == activeProgressFile?.id,
+                                        fgPrimary = fgPrimary,
+                                        fgSecondary = fgSecondary,
+                                        subtleSurface = subtleSurface,
+                                        subtleBorder = subtleBorder,
+                                        onClick = { onPlayFile(file.id, item.id, null) }
+                                    )
+                                }
                             }
+                        }
+
+                        if (!hasTmdbKey && !hasUniqueVisualsRow) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = "可在「设置 → TMDB 刮削与单集剧照」填写个人 Key 与中转地址，自动补全每集 16:9 官方剧照",
+                                color = fgMuted,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                modifier = Modifier.padding(horizontal = hPadding)
+                            )
                         }
 
                         // Episode Chunk Range Pills (`1-10`, `11-13`, `21-30`)
@@ -1262,7 +1417,14 @@ fun MediaDetailScreen(
                     onDismissRequest = { showOverflowMenu = false }
                 ) {
                     DropdownMenuItem(
-                        text = { Text("手动搜索与更换海报") },
+                        text = { Text("修改显示名（不动原文件）") },
+                        onClick = {
+                            showOverflowMenu = false
+                            showRenameDisplayDialog = true
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("手动搜索与匹配剧集 / 海报") },
                         onClick = {
                             showOverflowMenu = false
                             showMatchDialog = true
@@ -1330,9 +1492,18 @@ fun MediaDetailScreen(
                 Spacer(Modifier.height(6.dp))
 
                 QuickManageSheetRow(
+                    icon = Icons.Rounded.Edit,
+                    title = "修改显示名（原始文件不动）",
+                    subtitle = "自定义本片显示名称与年份，并可一键按新片名重新匹配海报",
+                    onClick = {
+                        showQuickManageSheet = false
+                        showRenameDisplayDialog = true
+                    }
+                )
+                QuickManageSheetRow(
                     icon = Icons.Rounded.ImageSearch,
-                    title = "手动搜索与更换海报",
-                    subtitle = "检索高清竖版海报、演职人员与剧情简介",
+                    title = "手动搜索与匹配剧集 / 海报",
+                    subtitle = "检索片名或指定具体某季某集，解决识别错片或季集错位",
                     onClick = {
                         showQuickManageSheet = false
                         showMatchDialog = true
@@ -1433,9 +1604,11 @@ fun MediaDetailScreen(
                                     .clip(RoundedCornerShape(8.dp))
                             ) {
                                 CinemaArtwork(
-                                    imageUrl = file.stillUrl ?: item.backdropUrl,
+                                    imageUrl = sanitizeStillUrl(file.stillUrl) ?: item.backdropUrl,
                                     title = epTitle,
                                     fallbackFile = file,
+                                    fallbackImageUrl = item.posterUrl,
+                                    fallbackAlignment = Alignment.TopCenter,
                                     isSeries = isSeries,
                                     modifier = Modifier.fillMaxSize()
                                 )
@@ -1488,12 +1661,38 @@ fun MediaDetailScreen(
     }
 
     if (showMatchDialog) {
-        ManualMatchTmdbDialog(
+        ManualMatchAndEpisodeSheet(
             initialQuery = item.title,
+            itemFiles = cleanFiles,
             hasTmdbKey = hasTmdbKey,
             onDismiss = { showMatchDialog = false },
             onSearch = onSearchTmdb,
-            onApply = onApplyManualMatch
+            onFetchSeasons = onFetchCandidateSeasons,
+            onFetchSeasonEpisodes = onFetchCandidateSeasonEpisodes,
+            onApply = onApplyManualMatchWithEpisodes
+        )
+    }
+
+    if (showRenameDisplayDialog) {
+        RenameDisplayOnlyDialog(
+            currentTitle = item.title,
+            currentYear = item.year,
+            currentType = resolvedCategory,
+            rawFileName = primaryPlayFile?.fileName,
+            onDismiss = { showRenameDisplayDialog = false },
+            onConfirm = { newTitle, newYear, newType, alsoRematch ->
+                onRenameDisplayOnly(newTitle, newYear, newType, alsoRematch)
+            }
+        )
+    }
+
+    editingFileEpisode?.let { targetFile ->
+        EditFileEpisodeDialog(
+            file = targetFile,
+            onDismiss = { editingFileEpisode = null },
+            onSave = { customTitle, seasonNum, epNum ->
+                onUpdateFileDisplayAndEpisode(targetFile.id, customTitle, seasonNum, epNum)
+            }
         )
     }
 
@@ -1513,6 +1712,10 @@ fun MediaDetailScreen(
             file = targetFile,
             sourceName = sourceNameMap[targetFile.sourceId],
             onDismiss = { inspectingFile = null },
+            onEditEpisode = {
+                inspectingFile = null
+                editingFileEpisode = targetFile
+            },
             onPlay = {
                 inspectingFile = null
                 selectedFileId = targetFile.id
@@ -1559,6 +1762,7 @@ private fun VideoTechParamsBottomSheet(
     file: MediaFileEntity,
     sourceName: String?,
     onDismiss: () -> Unit,
+    onEditEpisode: () -> Unit = {},
     onPlay: () -> Unit
 ) {
     val ext = LocalCineVaultColors.current
@@ -1592,6 +1796,9 @@ private fun VideoTechParamsBottomSheet(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
                 )
+                TextButton(onClick = onEditEpisode) {
+                    Text("改显示名/集数", color = ext.textSecondary, fontWeight = FontWeight.Medium)
+                }
                 TextButton(onClick = onPlay) {
                     Text("播放此文件", color = ext.iconAccent, fontWeight = FontWeight.SemiBold)
                 }
@@ -1750,7 +1957,7 @@ private fun TechParamRow(label: String, value: String) {
 }
 
 @Composable
-private fun VidHubMetadataPipeRow(
+internal fun VidHubMetadataPipeRow(
     rating: Float?,
     dateLabel: String?,
     region: String?,
@@ -1854,9 +2061,122 @@ private fun VidHubBareActionIcon(
 }
 
 @Composable
+private fun VidHubEpisodeCompactCard(
+    file: MediaFileEntity,
+    index: Int,
+    title: String,
+    progress: PlaybackProgressEntity?,
+    isCurrentActive: Boolean,
+    fgPrimary: Color,
+    fgSecondary: Color,
+    subtleSurface: Color,
+    subtleBorder: Color,
+    onClick: () -> Unit
+) {
+    val epNum = file.episodeNumber ?: (index + 1)
+    val inProgress = progress != null && progress.positionMs > 2000L && !progress.isWatched
+    val progressFrac = if (inProgress && progress!!.durationMs > 0L) {
+        (progress.positionMs.toFloat() / progress.durationMs.toFloat()).coerceIn(0.06f, 1f)
+    } else 0f
+    val totalMin = ((progress?.durationMs?.takeIf { it > 0L } ?: file.durationMs) / 60_000L).toInt()
+    val metaLabel = when {
+        inProgress -> "看到 ${formatDuration(progress!!.positionMs)}"
+        progress?.isWatched == true -> "已看完"
+        totalMin > 0 -> "${totalMin} 分钟"
+        file.fileSize > 0L -> formatFileSize(file.fileSize)
+        else -> "点击播放"
+    }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = if (isCurrentActive) fgPrimary.copy(alpha = 0.16f) else subtleSurface,
+        border = BorderStroke(
+            width = if (isCurrentActive) 1.3.dp else 0.7.dp,
+            color = if (isCurrentActive) fgPrimary.copy(alpha = 0.78f) else subtleBorder.copy(alpha = 0.42f)
+        ),
+        modifier = Modifier
+            .width(148.dp)
+            .height(84.dp)
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if ((file.seasonNumber ?: 1) == 0) "SP" else "%02d".format(epNum),
+                        color = fgPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (progress?.isWatched == true) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "已看完",
+                            tint = fgPrimary.copy(alpha = 0.85f),
+                            modifier = Modifier.size(15.dp)
+                        )
+                    } else if (isCurrentActive) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "继续播放",
+                            tint = fgPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                Column {
+                    Text(
+                        text = title,
+                        color = fgPrimary.copy(alpha = 0.92f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(1.dp))
+                    Text(
+                        text = metaLabel,
+                        color = fgSecondary.copy(alpha = 0.80f),
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (progressFrac > 0f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(fgPrimary.copy(alpha = 0.14f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progressFrac)
+                            .fillMaxHeight()
+                            .background(Color(0xFF7B61FF))
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun VidHubEpisodeLandscapeCard(
     file: MediaFileEntity,
     backdropFallback: String?,
+    posterFallback: String?,
     title: String,
     progress: PlaybackProgressEntity?,
     isCurrentActive: Boolean,
@@ -1889,9 +2209,11 @@ private fun VidHubEpisodeLandscapeCard(
                 )
         ) {
             CinemaArtwork(
-                imageUrl = file.stillUrl ?: backdropFallback,
+                imageUrl = sanitizeStillUrl(file.stillUrl) ?: backdropFallback,
                 title = title,
                 fallbackFile = file,
+                fallbackImageUrl = posterFallback,
+                fallbackAlignment = Alignment.TopCenter,
                 isSeries = true,
                 modifier = Modifier.fillMaxSize()
             )
@@ -2072,7 +2394,7 @@ private fun formatVidHubEpisodeCardTitle(
     }
 }
 
-private fun upgradeToHdPosterUrl(url: String?): String? {
+internal fun upgradeToHdPosterUrl(url: String?): String? {
     if (url.isNullOrBlank()) return null
     return url
         .replace("/s_ratio_poster/", "/l_ratio_poster/")
@@ -2087,7 +2409,7 @@ private fun upgradeToHdPosterUrl(url: String?): String? {
  * - Soft celadon/pastel mist with dark charcoal text for airy light posters (`声之形`)
  * - Rich editorial muted hue for colorful anime/cinema posters (`紫罗兰永恒花园`, `租借女友`)
  */
-private fun extractVidHubAmbientPalette(bitmap: Bitmap): AmbientPaletteResult {
+internal fun extractVidHubAmbientPalette(bitmap: Bitmap): AmbientPaletteResult {
     val w = bitmap.width
     val h = bitmap.height
     if (w <= 2 || h <= 2) {
@@ -2196,38 +2518,130 @@ private fun extractVidHubAmbientPalette(bitmap: Bitmap): AmbientPaletteResult {
     return AmbientPaletteResult(ambientColor = finalColor, isLightTop = isLightTop)
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun ManualMatchTmdbDialog(
+private fun ManualMatchAndEpisodeSheet(
     initialQuery: String,
+    itemFiles: List<MediaFileEntity>,
     hasTmdbKey: Boolean,
     onDismiss: () -> Unit,
     onSearch: suspend (String) -> List<TmdbCandidate>,
-    onApply: suspend (Int, MediaType, String) -> Result<MediaItemEntity>
+    onFetchSeasons: suspend (tmdbId: Int, mediaType: MediaType) -> List<TmdbSeasonSummary>,
+    onFetchSeasonEpisodes: suspend (tmdbId: Int, seasonNumber: Int) -> List<TmdbEpisodeInfo>,
+    onApply: suspend (tmdbId: Int, mediaType: MediaType, queryHint: String, fileEpisodeBindings: Map<String, Pair<Int, Int>>) -> Result<MediaItemEntity>
 ) {
+    val ext = LocalCineVaultColors.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
     var query by remember { mutableStateOf(initialQuery) }
     var directTmdbId by remember { mutableStateOf("") }
     var directType by remember { mutableStateOf(MediaType.MOVIE) }
     var searching by remember { mutableStateOf(false) }
+    var applying by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     var candidates by remember { mutableStateOf<List<TmdbCandidate>>(emptyList()) }
 
-    AlertDialog(
+    // Step 2 state: user picked a TV / Anime candidate and wants to select exact season & episode(s)
+    var selectedSeriesCandidate by remember { mutableStateOf<TmdbCandidate?>(null) }
+    var seasons by remember { mutableStateOf<List<TmdbSeasonSummary>>(emptyList()) }
+    var activeSeason by remember { mutableIntStateOf(itemFiles.firstOrNull()?.seasonNumber?.takeIf { it >= 0 } ?: 1) }
+    var seasonEpisodes by remember { mutableStateOf<List<TmdbEpisodeInfo>>(emptyList()) }
+    var loadingEpisodes by remember { mutableStateOf(false) }
+    var batchStartEp by remember { mutableIntStateOf(1) }
+    var activeBindingFileId by remember { mutableStateOf<String?>(itemFiles.firstOrNull()?.id) }
+    var fileBindings by remember(itemFiles) {
+        mutableStateOf(
+            itemFiles.mapIndexed { idx, f ->
+                f.id to ((f.seasonNumber ?: 1) to (f.episodeNumber ?: (idx + 1)))
+            }.toMap()
+        )
+    }
+
+    LaunchedEffect(selectedSeriesCandidate) {
+        val cand = selectedSeriesCandidate ?: return@LaunchedEffect
+        loadingEpisodes = true
+        val fetchedSeasons = onFetchSeasons(cand.tmdbId, cand.mediaType)
+        seasons = fetchedSeasons
+        val initialS = fetchedSeasons.firstOrNull { it.seasonNumber == activeSeason }?.seasonNumber
+            ?: fetchedSeasons.firstOrNull { it.seasonNumber > 0 }?.seasonNumber
+            ?: 1
+        activeSeason = initialS
+        seasonEpisodes = onFetchSeasonEpisodes(cand.tmdbId, initialS)
+        loadingEpisodes = false
+    }
+
+    LaunchedEffect(selectedSeriesCandidate, activeSeason) {
+        val cand = selectedSeriesCandidate ?: return@LaunchedEffect
+        loadingEpisodes = true
+        seasonEpisodes = onFetchSeasonEpisodes(cand.tmdbId, activeSeason)
+        loadingEpisodes = false
+    }
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text("手动搜索与匹配海报") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    if (hasTmdbKey) "优先使用你的 TMDB Key 检索，未命中时自动补充国内高速影视/番剧库。"
-                    else "无需配置密钥，输入中文或英文片名即可直接检索高清海报与演职员信息。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+        sheetState = sheetState,
+        containerColor = ext.canvas
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.86f)
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            val activeSeries = selectedSeriesCandidate
+            if (activeSeries == null) {
+                // =================================================================
+                // STEP 1: Search Movies / Series / Anime (or Bind by TMDB ID)
+                // =================================================================
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "手动搜索与匹配",
+                            color = ext.textPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (hasTmdbKey) "支持搜片名、选具体剧集（季/集）或按 TMDB ID 绑定，原始文件不动"
+                            else "输入中/英文片名检索，支持自由选择具体剧集（季/集），原始文件不动",
+                            color = ext.textSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text("关闭", color = ext.textSecondary)
+                    }
+                }
+
+                itemFiles.firstOrNull()?.fileName?.takeIf { it.isNotBlank() }?.let { raw ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = ext.pillTrack,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (itemFiles.size > 1) "原文件：$raw 等 ${itemFiles.size} 个文件" else "原文件：$raw",
+                            color = ext.textSecondary,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },
-                        label = { Text("片名搜索") },
+                        label = { Text("输入片名搜索（如：罗小黑战记）") },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
@@ -2242,26 +2656,439 @@ private fun ManualMatchTmdbDialog(
                                 searching = false
                             }
                         }
-                    ) { Text(if (searching) "…" else "搜") }
+                    ) { Text(if (searching) "…" else "搜索") }
                 }
 
-                if (candidates.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        candidates.take(5).forEach { c ->
+                status?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 18.dp)
+                ) {
+                    if (candidates.isNotEmpty()) {
+                        items(candidates.take(10), key = { "${it.tmdbId}|${it.mediaType.name}|${it.title}" }) { c ->
+                            val isEpisodicCandidate = c.mediaType == MediaType.SERIES || c.mediaType == MediaType.ANIME
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(12.dp),
+                                color = ext.card,
+                                border = BorderStroke(0.8.dp, ext.cardBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
-                                        scope.launch {
-                                            searching = true
-                                            val res = onApply(c.tmdbId, c.mediaType, query)
-                                            searching = false
-                                            res.onSuccess { onDismiss() }
-                                                .onFailure { status = "更新失败: ${it.message}" }
+                                    .clickable(enabled = !applying) {
+                                        if (isEpisodicCandidate) {
+                                            selectedSeriesCandidate = c
+                                        } else {
+                                            scope.launch {
+                                                applying = true
+                                                status = null
+                                                val res = onApply(c.tmdbId, c.mediaType, query, emptyMap())
+                                                applying = false
+                                                res.onSuccess {
+                                                    android.widget.Toast.makeText(context, "已匹配为「${it.title}」", android.widget.Toast.LENGTH_SHORT).show()
+                                                    onDismiss()
+                                                }.onFailure { status = "更新失败: ${it.message}" }
+                                            }
                                         }
                                     }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(42.dp)
+                                            .height(60.dp)
+                                            .clip(RoundedCornerShape(7.dp))
+                                    ) {
+                                        CinemaArtwork(
+                                            imageUrl = c.posterUrl,
+                                            title = c.title,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Text(
+                                            text = "${c.title} (${c.year ?: "未知年份"})",
+                                            color = ext.textPrimary,
+                                            fontSize = 14.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = listOfNotNull(
+                                                c.mediaType.label,
+                                                c.rating?.takeIf { it > 0f }?.let { "★ ${"%.1f".format(it)}" }
+                                            ).joinToString(" · "),
+                                            color = ext.textSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    if (isEpisodicCandidate) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = ext.tintedBg
+                                        ) {
+                                            Text(
+                                                text = "选季/集 ›",
+                                                color = ext.iconAccent,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                            )
+                                        }
+                                    } else {
+                                        Text(
+                                            text = "选择",
+                                            color = ext.iconAccent,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (hasTmdbKey) {
+                        item {
+                            Spacer(Modifier.height(6.dp))
+                            HorizontalDivider(color = ext.hairline)
+                            Spacer(Modifier.height(8.dp))
+                            Text("或直接输入 TMDB ID 精准绑定", color = ext.textSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedTextField(
+                                value = directTmdbId,
+                                onValueChange = { directTmdbId = it.filter(Char::isDigit) },
+                                label = { Text("TMDB ID（纯数字）") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(MediaType.MOVIE, MediaType.SERIES, MediaType.ANIME).forEach { mt ->
+                                    FilterChip(
+                                        selected = directType == mt,
+                                        onClick = { directType = mt },
+                                        label = { Text(mt.label) }
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    enabled = directTmdbId.toIntOrNull() != null && !applying,
+                                    onClick = {
+                                        val id = directTmdbId.toIntOrNull() ?: return@OutlinedButton
+                                        if (directType == MediaType.SERIES || directType == MediaType.ANIME) {
+                                            selectedSeriesCandidate = TmdbCandidate(
+                                                tmdbId = id,
+                                                mediaType = directType,
+                                                title = query.ifBlank { "TMDB #$id" },
+                                                originalTitle = null,
+                                                year = null,
+                                                rating = null,
+                                                overview = null,
+                                                posterUrl = null,
+                                                backdropUrl = null
+                                            )
+                                        } else {
+                                            scope.launch {
+                                                applying = true
+                                                val res = onApply(id, directType, query, emptyMap())
+                                                applying = false
+                                                res.onSuccess { onDismiss() }
+                                                    .onFailure { status = "直查失败: ${it.message}" }
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (directType == MediaType.MOVIE) "按 TMDB ID 绑定电影" else "按 TMDB ID 进入选季/集 ›")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // =================================================================
+                // STEP 2: Choose Specific Season & Episode(s) for Series / Anime
+                // =================================================================
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(
+                        onClick = { selectedSeriesCandidate = null },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text("‹ 重搜", color = ext.iconAccent, fontWeight = FontWeight.SemiBold)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = activeSeries.title,
+                            color = ext.textPrimary,
+                            fontSize = 16.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "为本地/网盘文件指定具体所属的季与集（不动原文件）",
+                            color = ext.textSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    TextButton(
+                        enabled = !applying,
+                        onClick = {
+                            scope.launch {
+                                applying = true
+                                status = null
+                                val res = onApply(activeSeries.tmdbId, activeSeries.mediaType, query, emptyMap())
+                                applying = false
+                                res.onSuccess {
+                                    android.widget.Toast.makeText(context, "已匹配剧集「${it.title}」", android.widget.Toast.LENGTH_SHORT).show()
+                                    onDismiss()
+                                }.onFailure { status = "匹配失败: ${it.message}" }
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("仅匹配整部剧", color = ext.textSecondary, fontSize = 12.5.sp)
+                    }
+                }
+
+                // Season Selector Row
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(seasons, key = { it.seasonNumber }) { s ->
+                        val selected = activeSeason == s.seasonNumber
+                        val label = if (s.episodeCount > 0) "${s.name} (${s.episodeCount}集)" else s.name
+                        FilterChip(
+                            selected = selected,
+                            onClick = { activeSeason = s.seasonNumber },
+                            label = { Text(label, fontSize = 12.5.sp) }
+                        )
+                    }
+                }
+
+                // Multi-file quick batch remap bar
+                if (itemFiles.size > 1) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ext.card,
+                        border = BorderStroke(0.7.dp, ext.cardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("批量顺排起始集：", color = ext.textSecondary, fontSize = 12.sp)
+                            Surface(
+                                onClick = { batchStartEp = (batchStartEp - 1).coerceAtLeast(1) },
+                                shape = CircleShape,
+                                color = ext.pillTrack,
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.Remove, contentDescription = null, tint = ext.textPrimary, modifier = Modifier.size(15.dp))
+                                }
+                            }
+                            Text("第 $batchStartEp 集", color = ext.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Surface(
+                                onClick = { batchStartEp = (batchStartEp + 1).coerceAtMost(999) },
+                                shape = CircleShape,
+                                color = ext.pillTrack,
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.Add, contentDescription = null, tint = ext.textPrimary, modifier = Modifier.size(15.dp))
+                                }
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Surface(
+                                onClick = {
+                                    fileBindings = itemFiles.mapIndexed { idx, f ->
+                                        f.id to (activeSeason to (batchStartEp + idx))
+                                    }.toMap()
+                                },
+                                shape = CircleShape,
+                                color = ext.tintedBg
+                            ) {
+                                Text(
+                                    text = "全部设为第${activeSeason}季",
+                                    color = ext.iconAccent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Active file selector (when multiple files exist)
+                val currentFile = itemFiles.firstOrNull { it.id == activeBindingFileId } ?: itemFiles.firstOrNull()
+                val currentBinding = currentFile?.let { fileBindings[it.id] } ?: (activeSeason to 1)
+
+                if (itemFiles.size > 1) {
+                    Text(
+                        text = "点击下方文件可单独指定其对应集数（共 ${itemFiles.size} 个文件）：",
+                        color = ext.textSecondary,
+                        fontSize = 12.sp
+                    )
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        itemsIndexed(itemFiles, key = { _, f -> f.id }) { idx, f ->
+                            val isAct = f.id == currentFile?.id
+                            val (bs, be) = fileBindings[f.id] ?: (activeSeason to (idx + 1))
+                            Surface(
+                                onClick = {
+                                    activeBindingFileId = f.id
+                                    activeSeason = bs
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isAct) ext.tintedBg else ext.card,
+                                border = BorderStroke(
+                                    width = if (isAct) 1.2.dp else 0.7.dp,
+                                    color = if (isAct) ext.iconAccent else ext.cardBorder
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.widthIn(max = 180.dp).padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "S${bs.toString().padStart(2, '0')}E${be.toString().padStart(2, '0')}",
+                                        color = if (isAct) ext.iconAccent else ext.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = f.fileName,
+                                        color = ext.textSecondary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Manual exact Season / Episode Stepper for current file
+                if (currentFile != null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ext.card,
+                        border = BorderStroke(0.7.dp, ext.cardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "当前文件：${currentFile.fileName}",
+                                color = ext.textSecondary,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text("已绑定：", color = ext.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                Surface(
+                                    onClick = {
+                                        val nextEp = (currentBinding.second - 1).coerceAtLeast(1)
+                                        fileBindings = fileBindings + (currentFile.id to (activeSeason to nextEp))
+                                    },
+                                    shape = CircleShape,
+                                    color = ext.pillTrack,
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Rounded.Remove, contentDescription = null, tint = ext.textPrimary, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                Text(
+                                    text = if (activeSeason == 0) "特典 第 ${currentBinding.second} 集" else "第 $activeSeason 季 · 第 ${currentBinding.second} 集",
+                                    color = ext.iconAccent,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Surface(
+                                    onClick = {
+                                        val nextEp = (currentBinding.second + 1).coerceAtMost(999)
+                                        fileBindings = fileBindings + (currentFile.id to (activeSeason to nextEp))
+                                    },
+                                    shape = CircleShape,
+                                    color = ext.pillTrack,
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Rounded.Add, contentDescription = null, tint = ext.textPrimary, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Real TMDB Season Episode Picker List (when available)
+                if (loadingEpisodes) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = ext.accent)
+                        Spacer(Modifier.width(8.dp))
+                        Text("正在加载第 $activeSeason 季分集列表…", color = ext.textSecondary, fontSize = 12.5.sp)
+                    }
+                } else if (seasonEpisodes.isNotEmpty() && currentFile != null) {
+                    Text(
+                        text = "点选具体剧集直接绑定给「${currentFile.fileName}」：",
+                        color = ext.textSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                        contentPadding = PaddingValues(bottom = 8.dp)
+                    ) {
+                        items(seasonEpisodes, key = { it.episodeNumber }) { ep ->
+                            val isChosen = currentBinding.first == activeSeason && currentBinding.second == ep.episodeNumber
+                            Surface(
+                                onClick = {
+                                    fileBindings = fileBindings + (currentFile.id to (activeSeason to ep.episodeNumber))
+                                },
+                                shape = RoundedCornerShape(11.dp),
+                                color = if (isChosen) ext.tintedBg else ext.card,
+                                border = BorderStroke(
+                                    width = if (isChosen) 1.2.dp else 0.7.dp,
+                                    color = if (isChosen) ext.iconAccent else ext.cardBorder
+                                ),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
                                     modifier = Modifier.padding(8.dp),
@@ -2270,84 +3097,288 @@ private fun ManualMatchTmdbDialog(
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .width(36.dp)
-                                            .height(52.dp)
+                                            .width(72.dp)
+                                            .height(42.dp)
                                             .clip(RoundedCornerShape(6.dp))
+                                            .background(ext.pillTrack),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        CinemaArtwork(
-                                            imageUrl = c.posterUrl,
-                                            title = c.title,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
+                                        if (!ep.stillUrl.isNullOrBlank()) {
+                                            AsyncImage(
+                                                model = ep.stillUrl,
+                                                contentDescription = null,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            Text(
+                                                text = "E${ep.episodeNumber.toString().padStart(2, '0')}",
+                                                color = ext.textSecondary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
                                     }
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            "${c.title} (${c.year ?: "未知年份"})",
+                                            text = "第 ${ep.episodeNumber} 集" + (ep.title?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""),
+                                            color = if (isChosen) ext.iconAccent else ext.textPrimary,
+                                            fontSize = 13.5.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                        Text(
-                                            listOfNotNull(
-                                                c.mediaType.label,
-                                                c.rating?.takeIf { it > 0f }?.let { "★ ${"%.1f".format(it)}" }
-                                            ).joinToString(" · "),
-                                            style = MaterialTheme.typography.labelSmall
+                                        ep.overview?.takeIf { it.isNotBlank() }?.let { ov ->
+                                            Text(
+                                                text = ov,
+                                                color = ext.textSecondary,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    if (isChosen) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "已选",
+                                            tint = ext.iconAccent,
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                 }
                             }
                         }
                     }
+                } else {
+                    Spacer(Modifier.weight(1f))
                 }
 
-                if (hasTmdbKey) {
-                    HorizontalDivider()
-                    Text("或直接输入 TMDB ID 精准绑定", style = MaterialTheme.typography.labelMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = directTmdbId,
-                            onValueChange = { directTmdbId = it.filter(Char::isDigit) },
-                            label = { Text("TMDB ID") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
+                status?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+
+                Button(
+                    enabled = !applying,
+                    onClick = {
+                        scope.launch {
+                            applying = true
+                            status = null
+                            val res = onApply(
+                                activeSeries.tmdbId,
+                                activeSeries.mediaType,
+                                query,
+                                fileBindings
+                            )
+                            applying = false
+                            res.onSuccess {
+                                android.widget.Toast.makeText(context, "已匹配「${it.title}」并更新剧集绑定", android.widget.Toast.LENGTH_SHORT).show()
+                                onDismiss()
+                            }.onFailure { status = "保存失败: ${it.message}" }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        text = if (applying) "正在保存并拉取剧集信息…" else "确认匹配并保存剧集绑定",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RenameDisplayOnlyDialog(
+    currentTitle: String,
+    currentYear: Int?,
+    currentType: MediaType,
+    rawFileName: String?,
+    onDismiss: () -> Unit,
+    onConfirm: suspend (newTitle: String, newYear: Int?, newType: MediaType?, alsoRematch: Boolean) -> Result<MediaItemEntity>
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var titleText by remember { mutableStateOf(currentTitle) }
+    var yearText by remember { mutableStateOf(currentYear?.toString().orEmpty()) }
+    var selectedType by remember { mutableStateOf(currentType) }
+    var saving by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("修改显示名（原始文件不动）") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "仅修改 Lumo 片库里的显示名称与分类，绝不会修改网盘或本地硬盘里的原始文件名。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (!rawFileName.isNullOrBlank()) {
+                    Text(
+                        text = "原文件：$rawFileName",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedTextField(
+                    value = titleText,
+                    onValueChange = { titleText = it },
+                    label = { Text("显示片名（如：罗小黑战记）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = yearText,
+                    onValueChange = { yearText = it.filter(Char::isDigit).take(4) },
+                    label = { Text("年份（可选，如：2019）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(MediaType.MOVIE, MediaType.SERIES, MediaType.ANIME, MediaType.OTHER).forEach { mt ->
                         FilterChip(
-                            selected = directType == MediaType.MOVIE,
-                            onClick = { directType = MediaType.MOVIE },
-                            label = { Text("电影") }
-                        )
-                        FilterChip(
-                            selected = directType == MediaType.SERIES,
-                            onClick = { directType = MediaType.SERIES },
-                            label = { Text("剧集") }
-                        )
-                        FilterChip(
-                            selected = directType == MediaType.ANIME,
-                            onClick = { directType = MediaType.ANIME },
-                            label = { Text("动漫") }
+                            selected = selectedType == mt,
+                            onClick = { selectedType = mt },
+                            label = { Text(mt.label) }
                         )
                     }
-                    OutlinedButton(
-                        enabled = directTmdbId.toIntOrNull() != null && !searching,
-                        onClick = {
-                            val id = directTmdbId.toIntOrNull() ?: return@OutlinedButton
-                            scope.launch {
-                                searching = true
-                                val res = onApply(id, directType, query)
-                                searching = false
-                                res.onSuccess { onDismiss() }
-                                    .onFailure { status = "直查失败: ${it.message}" }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("按 TMDB ID 强制更新海报与简介") }
                 }
-
-                status?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+                errorMsg?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(
+                    enabled = !saving && titleText.isNotBlank(),
+                    onClick = {
+                        scope.launch {
+                            saving = true
+                            errorMsg = null
+                            val res = onConfirm(titleText, yearText.toIntOrNull(), selectedType, false)
+                            saving = false
+                            res.onSuccess {
+                                android.widget.Toast.makeText(context, "已改名为「${it.title}」（原文件未改动）", android.widget.Toast.LENGTH_SHORT).show()
+                                onDismiss()
+                            }.onFailure { errorMsg = it.message }
+                        }
+                    }
+                ) { Text("仅改名") }
+                Button(
+                    enabled = !saving && titleText.isNotBlank(),
+                    onClick = {
+                        scope.launch {
+                            saving = true
+                            errorMsg = null
+                            val res = onConfirm(titleText, yearText.toIntOrNull(), selectedType, true)
+                            saving = false
+                            res.onSuccess {
+                                val tip = if (!it.posterUrl.isNullOrBlank()) {
+                                    "已改名为「${it.title}」并匹配到海报"
+                                } else {
+                                    "已改名为「${it.title}」（暂未搜到海报，可点击手动搜索）"
+                                }
+                                android.widget.Toast.makeText(context, tip, android.widget.Toast.LENGTH_SHORT).show()
+                                onDismiss()
+                            }.onFailure { errorMsg = it.message }
+                        }
+                    }
+                ) { Text(if (saving) "匹配中…" else "改名并匹配海报") }
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun EditFileEpisodeDialog(
+    file: MediaFileEntity,
+    onDismiss: () -> Unit,
+    onSave: suspend (customDisplayTitle: String?, seasonNumber: Int?, episodeNumber: Int?) -> Result<MediaFileEntity>
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var displayTitle by remember { mutableStateOf(file.episodeTitle.orEmpty()) }
+    var seasonText by remember { mutableStateOf(file.seasonNumber?.toString().orEmpty()) }
+    var episodeText by remember { mutableStateOf(file.episodeNumber?.toString().orEmpty()) }
+    var saving by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("修改单集显示名与季/集号") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "原文件：${file.fileName}（原始文件不会被修改）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                OutlinedTextField(
+                    value = displayTitle,
+                    onValueChange = { displayTitle = it },
+                    label = { Text("本集显示名（留空则自动拉取或显示集数）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = seasonText,
+                        onValueChange = { seasonText = it.filter(Char::isDigit).take(3) },
+                        label = { Text("第几季 (0=特典)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = episodeText,
+                        onValueChange = { episodeText = it.filter(Char::isDigit).take(4) },
+                        label = { Text("第几集") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                errorMsg?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !saving,
+                onClick = {
+                    scope.launch {
+                        saving = true
+                        errorMsg = null
+                        val res = onSave(
+                            displayTitle.trim().takeIf { it.isNotEmpty() },
+                            seasonText.toIntOrNull(),
+                            episodeText.toIntOrNull()
+                        )
+                        saving = false
+                        res.onSuccess {
+                            android.widget.Toast.makeText(context, "已保存单集显示名与季/集映射", android.widget.Toast.LENGTH_SHORT).show()
+                            onDismiss()
+                        }.onFailure { errorMsg = it.message }
+                    }
+                }
+            ) { Text(if (saving) "保存中…" else "保存") }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) { Text("取消") }
+        }
     )
 }
 

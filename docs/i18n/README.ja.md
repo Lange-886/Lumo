@@ -25,13 +25,13 @@
 
 ---
 
-## スクリーンショット（v2.5.3 実機撮影）
+## スクリーンショット（v2.5.16 実機撮影）
 
-| ダークテーマ · 4分類ポスターウォール | ライトテーマ · 4分類ポスターウォール | 没入型詳細画面 · マルチ画質切替 | ソース管理 · クラウド / USB / NAS |
+| ダークテーマ · アンビエントカルーセル | ライトテーマ · 動的カラーグロー | 没入型詳細画面 · マルチ画質切替 | ソース管理 · クラウド / USB / NAS |
 | :---: | :---: | :---: | :---: |
 | <img src="../../docs/screenshots/phone-home-dark.png" width="200" alt="Lumo ダークホーム" /> | <img src="../../docs/screenshots/phone-home-light.png" width="200" alt="Lumo ライトホーム" /> | <img src="../../docs/screenshots/phone-detail-dark.png" width="200" alt="Lumo 詳細画面" /> | <img src="../../docs/screenshots/phone-sources-light.png" width="200" alt="Lumo ソース画面" /> |
 
-| タブレット横画面 · ダーク2ペイン | タブレット横画面 · ライト設定＆ライブプレビュー |
+| タブレット横画面 · ダーク横スクロール棚 | タブレット横画面 · ライト設定＆ライブプレビュー |
 | :---: | :---: |
 | <img src="../../docs/screenshots/tablet-home-dark.png" width="420" alt="Lumo タブレットライブラリ" /> | <img src="../../docs/screenshots/tablet-settings-light.png" width="420" alt="Lumo タブレット設定" /> |
 
@@ -43,10 +43,10 @@
 
 ## 主な機能
 
-- **Media3 + libmpv デュアルエンジン切替**：ハードウェアデコード・HDR/Dolby Vision パススルー・PiP・`libass` による ASS/SSA 字幕＆MKV 内蔵フォント描画・Jellyfin FFmpeg 音声デコード（AC3 / EAC3 / DTS / TrueHD / FLAC）・`libmpv` GPU カラー調整＆HDR トーンマッピングに対応。
-- **外部ディスプレイ / AR グラス純粋出力（USB-C DP / HDMI）**：Android `Presentation` により外部画面へ字幕付きネイティブ解像度出力。スマホ側は OLED 消灯省電力リモコンとして操作可能。
-- **4分類ライブラリ（映画・ドラマ・アニメ・その他）**：マルチ画質バージョンの自動統合、リアルタイム動画/音声/字幕トラック詳細インスペクタ、ローカル `.nfo` 優先＆BYOK TMDB メタデータ取得に対応。
-- **オープンプロトコル＆サーバーレス同期**：ローカル SAF / USB OTG、SMB 2/3、WebDAV、Emby / Jellyfin、`.strm`、ローカル JSON バックアップ/復元、WebDAV 双方向再生位置同期をサポート。
+- **Media3 + libmpv デュアルエンジン切替**：ハードウェアデコード・HDR/Dolby Vision パススルー・PiP・`libass` による ASS/SSA 字幕＆MKV 内蔵フォント描画・Jellyfin FFmpeg 音声デコード（AC3 / EAC3 / DTS / TrueHD / FLAC）・ネットワーク専用バッファバー・`libmpv` GPU カラー調整＆HDR トーンマッピングに対応。
+- **外部ディスプレイ / AR グラス独立プロファイル出力（USB-C DP / HDMI）**：Android `Presentation` により外部画面へ字幕付きネイティブ解像度出力＆OLED 消灯リモコン対応。端末／ミラー用と外部出力用で **50%–150% 動画ズーム・7種アスペクト比・8–72 sp 字幕サイズ・0%–100% 縦位置**を独立保存可能。
+- **没入型アンビエントホーム＆10倍並列永久ポスターボールト**：ポスター主色抽出による動的アンビエント背景、ドラッグ＆ドロップ並べ替え可能な横スクロール棚、10並列スクレイピング、**永久ポスターボールト**（ソース削除後もローカル再利用）、カスタム TMDB プロキシ＆16:9 エピソードスチル、さらに**元ファイル名を変更せずに表示名・シーズン／話数を手動補正**できる高精度マッチングを搭載。
+- **オープンプロトコル＆高速クラウド連携**：ローカル SAF / USB OTG、SMB 2/3、WebDAV、Emby / Jellyfin、`.strm`、各種個人クラウドのマルチフォルダ追加マウント＆チャンク先読みプロキシ高速化、ローカル JSON バックアップ/復元、WebDAV 双方向再生位置同期をサポート。
 - **安全なアプリ内自動更新 & Obtainium 対応**：ダウンロード後に **SHA-256 と公式署名証明書を自動検証**。上書きアップデートでもライブラリと視聴履歴を 100% 保持します。
 
 ---

@@ -179,10 +179,10 @@ class Media3PlayerEngine(
         }
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
 
-        val minBufferMs = (settings.effectiveNetworkBufferSec * 1000).coerceIn(5_000, 30_000)
-        val maxBufferMs = maxOf(minBufferMs * 2, (settings.effectiveCacheLimitMb * 650).coerceIn(20_000, 120_000))
+        val minBufferMs = (settings.effectiveNetworkBufferSec * 1000).coerceIn(15_000, 45_000)
+        val maxBufferMs = maxOf(minBufferMs * 2, (settings.effectiveCacheLimitMb * 900).coerceIn(60_000, 150_000))
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(minBufferMs, maxBufferMs, 1_500, 3_000)
+            .setBufferDurationsMs(minBufferMs, maxBufferMs, 1_500, 2_500)
             .build()
 
         // Native libass ASS/SSA subtitle handler (supports embedded MKV ASS + embedded TTF/OTF fonts + external .ass/.ssa)
@@ -274,7 +274,8 @@ class Media3PlayerEngine(
         exo.playWhenReady = true
         player = exo
 
-        val initialAspect = AspectMode.fromString(settings.defaultAspectMode)
+        val initialAspect = settings.effectiveAspectMode(isExternalDisplaySurface)
+        val initialScale = settings.effectiveVideoScale(isExternalDisplaySurface)
         _state.update {
             it.copy(
                 engine = ActiveEngineType.MEDIA3,
@@ -285,6 +286,7 @@ class Media3PlayerEngine(
                 errorMessage = null,
                 speed = initialSpeed,
                 aspectMode = initialAspect,
+                videoScale = initialScale,
                 positionMs = startPositionMs.coerceAtLeast(0L)
             )
         }
@@ -494,6 +496,10 @@ class Media3PlayerEngine(
 
     override fun setAspectMode(mode: AspectMode) {
         _state.update { it.copy(aspectMode = mode) }
+    }
+
+    override fun setVideoScale(scale: Float) {
+        _state.update { it.copy(videoScale = scale.coerceIn(0.50f, 1.50f)) }
     }
 
     override fun selectAudioTrack(trackId: String) {

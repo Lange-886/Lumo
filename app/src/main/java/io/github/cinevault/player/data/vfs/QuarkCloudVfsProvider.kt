@@ -35,6 +35,7 @@ class QuarkCloudVfsProvider(
 ) : VfsProvider {
 
     private val effectiveUa: String = config.userAgent.trim().ifBlank { DEFAULT_DESKTOP_UA }
+    private val downloadUa: String = resolveDownloadUserAgent(config.userAgent)
     private val rootFid: String = config.rootFolderId.trim().ifBlank { "0" }
     private val cookieSessionKey: String = config.authCookie.trim().hashCode().toString()
     private val sourceKey: String = "quark:${cookieSessionKey}:$rootFid"
@@ -58,13 +59,40 @@ class QuarkCloudVfsProvider(
         }
     }
 
-    private fun buildCommonHeaders(): Map<String, String> {
+    private fun hasPuusCookie(): Boolean =
+        currentCookie().split(';').any { seg ->
+            val trimmed = seg.trim()
+            trimmed.startsWith("__puus=") && trimmed.substringAfter('=').isNotBlank()
+        }
+
+    private suspend fun ensureSessionBootstrapped(force: Boolean = false) {
+        if (currentCookie().isBlank()) return
+        if (!force && hasPuusCookie()) return
+        val endpoints = listOf(
+            CONFIG_ENDPOINT,
+            MEMBER_ENDPOINT
+        )
+        for (ep in endpoints) {
+            if (!force && hasPuusCookie()) break
+            CloudRateLimiter.acquire("quark", 180L)
+            val req = Request.Builder().url(ep).get().apply {
+                buildCommonHeaders().forEach { (k, v) -> header(k, v) }
+            }.build()
+            runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    captureSetCookies(resp.headers("Set-Cookie"))
+                }
+            }
+        }
+    }
+
+    private fun buildCommonHeaders(userAgentOverride: String? = null): Map<String, String> {
         val headers = LinkedHashMap<String, String>()
         val cookie = currentCookie()
         if (cookie.isNotBlank()) {
             headers["Cookie"] = cookie
         }
-        headers["User-Agent"] = effectiveUa
+        headers["User-Agent"] = userAgentOverride?.takeIf { it.isNotBlank() } ?: effectiveUa
         headers["Referer"] = REFERER_QUARK
         headers["Origin"] = ORIGIN_QUARK
         headers["Accept"] = "application/json, text/plain, */*"
@@ -77,27 +105,41 @@ class QuarkCloudVfsProvider(
             if (currentCookie().isBlank()) {
                 throw IOException("请先使用内置网页登录夸克网盘，或手动填写 Cookie")
             }
-            CloudRateLimiter.acquire("quark", CloudRateLimiter.QUARK_INTERVAL_MS)
+            ensureSessionBootstrapped()
             val encodedFid = URLEncoder.encode(rootFid, "UTF-8")
             val url = "$SORT_ENDPOINT?pr=ucpro&fr=pc&pdir_fid=$encodedFid&_page=1&_size=20&_fetch_total=1&_sort=file_type:asc,file_name:asc"
-            val req = Request.Builder().url(url).get().apply {
-                buildCommonHeaders().forEach { (k, v) -> header(k, v) }
-            }.build()
 
-            httpClient.newCall(req).execute().use { resp ->
-                captureSetCookies(resp.headers("Set-Cookie"))
-                val body = resp.body?.string().orEmpty()
-                if (resp.code == 401 || resp.code == 403) {
-                    throw IOException("夸克网盘登录已过期或拒绝访问 (HTTP ${resp.code})，请重新登录")
+            suspend fun attempt(): QuarkSortPage {
+                CloudRateLimiter.acquire("quark", CloudRateLimiter.QUARK_INTERVAL_MS)
+                val req = Request.Builder().url(url).get().apply {
+                    buildCommonHeaders().forEach { (k, v) -> header(k, v) }
+                }.build()
+                return httpClient.newCall(req).execute().use { resp ->
+                    captureSetCookies(resp.headers("Set-Cookie"))
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.code == 401 || resp.code == 403) {
+                        throw IOException("夸克网盘登录已过期或拒绝访问 (HTTP ${resp.code})，请重新登录")
+                    }
+                    if (!resp.isSuccessful) {
+                        throw IOException("夸克网盘连接失败: HTTP ${resp.code}")
+                    }
+                    parseSortResponse(body, "/")
                 }
-                if (!resp.isSuccessful) {
-                    throw IOException("夸克网盘连接失败: HTTP ${resp.code}")
-                }
-                val page = parseSortResponse(body, "/")
-                page.directoryIdsByPath.forEach { (p, id) -> dirFidCache["$sourceKey:$p"] = id }
-                val count = if (page.total > 0) page.total else page.items.size
-                "夸克网盘连接成功，当前目录共 $count 项"
             }
+
+            val page = try {
+                attempt()
+            } catch (ex: IOException) {
+                if (ex.message.orEmpty().contains("登录")) {
+                    ensureSessionBootstrapped(force = true)
+                    attempt()
+                } else {
+                    throw ex
+                }
+            }
+            page.directoryIdsByPath.forEach { (p, id) -> dirFidCache["$sourceKey:$p"] = id }
+            val count = if (page.total > 0) page.total else page.items.size
+            "夸克网盘连接成功，当前目录共 $count 项"
         }
     }
 
@@ -107,7 +149,7 @@ class QuarkCloudVfsProvider(
                 throw IOException("夸克网盘未登录，请先完成扫码或账号登录")
             }
             val normPath = WebDavXmlParser.normalizePath(virtualPath)
-            val targetFid = folderId.trim().ifBlank { "0" }
+            val targetFid = folderId.trim().takeIf { it.isNotBlank() && it != "/" } ?: "0"
             fetchAllPagesForFid(targetFid, normPath)
         }
 
@@ -154,22 +196,47 @@ class QuarkCloudVfsProvider(
     }
 
     private suspend fun fetchAllPagesForFid(fid: String, parentPath: String): List<VfsFile> {
+        ensureSessionBootstrapped()
         val allItems = ArrayList<VfsFile>()
         val encodedFid = URLEncoder.encode(fid, "UTF-8")
+        var retriedBootstrap = false
         for (page in 1..MAX_PAGES) {
-            CloudRateLimiter.acquire("quark", CloudRateLimiter.QUARK_INTERVAL_MS)
             val url = "$SORT_ENDPOINT?pr=ucpro&fr=pc&pdir_fid=$encodedFid&_page=$page&_size=$PAGE_SIZE&_fetch_total=1&_sort=file_type:asc,file_name:asc"
-            val req = Request.Builder().url(url).get().apply {
-                buildCommonHeaders().forEach { (k, v) -> header(k, v) }
-            }.build()
 
-            val parsedPage = httpClient.newCall(req).execute().use { resp ->
-                captureSetCookies(resp.headers("Set-Cookie"))
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful && body.isBlank()) {
-                    throw IOException("夸克目录读取失败: HTTP ${resp.code}")
+            suspend fun fetchOne(): QuarkSortPage {
+                CloudRateLimiter.acquire("quark", CloudRateLimiter.QUARK_INTERVAL_MS)
+                val req = Request.Builder().url(url).get().apply {
+                    buildCommonHeaders().forEach { (k, v) -> header(k, v) }
+                }.build()
+                return httpClient.newCall(req).execute().use { resp ->
+                    captureSetCookies(resp.headers("Set-Cookie"))
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.code == 429) {
+                        CloudRateLimiter.reportRateLimit("quark", 1_500L)
+                        throw IOException("夸克网盘请求偏快，正在自动降速重试 (HTTP 429)")
+                    }
+                    if (resp.code == 401 || resp.code == 403) {
+                        throw IOException("夸克网盘登录已过期 (HTTP ${resp.code})，请重新登录")
+                    }
+                    if (!resp.isSuccessful && body.isBlank()) {
+                        throw IOException("夸克目录读取失败: HTTP ${resp.code}")
+                    }
+                    parseSortResponse(body, parentPath)
                 }
-                parseSortResponse(body, parentPath)
+            }
+
+            val parsedPage = try {
+                fetchOne()
+            } catch (ex: IOException) {
+                if (!retriedBootstrap && ex.message.orEmpty().contains("登录")) {
+                    retriedBootstrap = true
+                    ensureSessionBootstrapped(force = true)
+                    fetchOne()
+                } else if (ex.message.orEmpty().contains("429")) {
+                    fetchOne()
+                } else {
+                    throw ex
+                }
             }
             parsedPage.directoryIdsByPath.forEach { (p, id) -> dirFidCache["$sourceKey:$p"] = id }
             allItems.addAll(parsedPage.items)
@@ -184,6 +251,7 @@ class QuarkCloudVfsProvider(
 
     override suspend fun resolveDirectTarget(path: String, fileName: String): PlayableTarget? =
         withContext(Dispatchers.IO) {
+            ensureSessionBootstrapped()
             val fid = resolveFileFid(path, fileName) ?: return@withContext null
             val payload = buildJsonObject {
                 putJsonArray("fids") { add(JsonPrimitive(fid)) }
@@ -192,7 +260,11 @@ class QuarkCloudVfsProvider(
             val primary = requestDownloadTarget(DOWNLOAD_ENDPOINT_PRIMARY, payload, fileName)
             if (primary != null) return@withContext primary
 
-            requestDownloadTarget(DOWNLOAD_ENDPOINT_FALLBACK, payload, fileName)
+            val fallback = requestDownloadTarget(DOWNLOAD_ENDPOINT_FALLBACK, payload, fileName)
+            if (fallback != null) return@withContext fallback
+
+            // Fallback to Quark native video streaming API (4K/2K/Super/High/Normal) if direct download is restricted
+            requestVideoPlayTarget(fid, fileName)
         }
 
     private suspend fun resolveFileFid(path: String, fileName: String): String? {
@@ -218,7 +290,7 @@ class QuarkCloudVfsProvider(
         val req = Request.Builder()
             .url(endpointUrl)
             .post(reqBody)
-            .apply { buildCommonHeaders().forEach { (k, v) -> header(k, v) } }
+            .apply { buildCommonHeaders(userAgentOverride = downloadUa).forEach { (k, v) -> header(k, v) } }
             .build()
 
         return runCatching {
@@ -229,7 +301,39 @@ class QuarkCloudVfsProvider(
                 parseDownloadResponse(
                     bodyJson = body,
                     cookie = currentCookie(),
-                    userAgent = effectiveUa,
+                    userAgent = downloadUa,
+                    fileName = fileName,
+                    extraHeaders = config.customHeaders
+                )
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun requestVideoPlayTarget(
+        fid: String,
+        fileName: String
+    ): PlayableTarget? {
+        CloudRateLimiter.acquire("quark-play", 200L)
+        val payload = buildJsonObject {
+            put("fid", JsonPrimitive(fid))
+            put("resolutions", JsonPrimitive("normal,low,high,super,2k,4k"))
+            put("supports", JsonPrimitive("fmp4,m3u8"))
+        }.toString()
+        val req = Request.Builder()
+            .url(VIDEO_PLAY_ENDPOINT)
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .apply { buildCommonHeaders(userAgentOverride = downloadUa).forEach { (k, v) -> header(k, v) } }
+            .build()
+
+        return runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                captureSetCookies(resp.headers("Set-Cookie"))
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful && body.isBlank()) return@use null
+                parseVideoPlayResponse(
+                    bodyJson = body,
+                    cookie = currentCookie(),
+                    userAgent = downloadUa,
                     fileName = fileName,
                     extraHeaders = config.customHeaders
                 )
@@ -272,13 +376,34 @@ class QuarkCloudVfsProvider(
         const val CLOUD_ID_PREFIX = "cloudid:"
         const val DEFAULT_DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        /**
+         * Quark PC Desktop Client User-Agent required by `/file/download?pr=ucpro&fr=pc`
+         * so large movies (>4GB / 4K BluRay) are NOT rejected with HTTP 400 code 23018
+         * ("download file size limit").
+         */
+        const val QUARK_PC_CLIENT_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.0 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch"
         private const val REFERER_QUARK = "https://pan.quark.cn/"
         private const val ORIGIN_QUARK = "https://pan.quark.cn"
+        private const val CONFIG_ENDPOINT = "https://drive-pc.quark.cn/1/clouddrive/config?pr=ucpro&fr=pc"
+        private const val MEMBER_ENDPOINT =
+            "https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&fetch_subscribe=true&fetch_identity=true"
         private const val SORT_ENDPOINT = "https://drive-pc.quark.cn/1/clouddrive/file/sort"
         private const val DOWNLOAD_ENDPOINT_PRIMARY =
             "https://drive-pc.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc"
         private const val DOWNLOAD_ENDPOINT_FALLBACK =
             "https://drive.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc"
+        private const val VIDEO_PLAY_ENDPOINT =
+            "https://drive-pc.quark.cn/1/clouddrive/file/v2/play?pr=ucpro&fr=pc"
+
+        internal fun resolveDownloadUserAgent(configuredUa: String): String {
+            val trimmed = configuredUa.trim()
+            return if (trimmed.contains("quark-cloud-drive/", ignoreCase = true)) {
+                trimmed
+            } else {
+                QUARK_PC_CLIENT_UA
+            }
+        }
         private const val PAGE_SIZE = 100
         private const val MAX_PAGES = 20
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -360,7 +485,10 @@ class QuarkCloudVfsProvider(
                 val fileName = obj.str("file_name")
                 if (fid.isBlank() || fileName.isBlank()) continue
 
-                val isDir = obj.boolOrNull("dir") ?: (obj.boolOrNull("file") == false)
+                val fileTypeStr = obj.str("file_type")
+                val isDir = obj.boolOrNull("dir")
+                    ?: obj.boolOrNull("file")?.not()
+                    ?: (fileTypeStr == "0")
                 val size = if (isDir) 0L else obj.long("size")
                 val rawTime = obj.long("updated_at").let {
                     if (it == 0L) obj.long("created_at") else it
@@ -371,6 +499,16 @@ class QuarkCloudVfsProvider(
                 if (isDir) {
                     dirMap[childPath] = fid
                 }
+                val thumbUrl = if (isDir) null else {
+                    val bigInfo = obj["big_extra_info"] as? JsonObject
+                    listOf(
+                        obj.str("preview_url"),
+                        obj.str("thumbnail"),
+                        bigInfo?.str("thumbnail").orEmpty(),
+                        bigInfo?.str("preview_url").orEmpty()
+                    ).firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+                        ?.replace("http://", "https://")
+                }
                 items += VfsFile(
                     name = fileName,
                     path = childPath,
@@ -378,7 +516,8 @@ class QuarkCloudVfsProvider(
                     size = size,
                     modifiedAt = modifiedAt,
                     mimeType = if (isDir) "inode/directory" else MediaExtensions.mimeTypeFor(fileName),
-                    extraUri = "$CLOUD_ID_PREFIX$fid"
+                    extraUri = "$CLOUD_ID_PREFIX$fid",
+                    thumbnailUrl = thumbUrl
                 )
             }
             return QuarkSortPage(total = total, items = items, directoryIdsByPath = dirMap)
@@ -415,26 +554,78 @@ class QuarkCloudVfsProvider(
             )
         }
 
+        internal fun parseVideoPlayResponse(
+            bodyJson: String,
+            cookie: String,
+            userAgent: String = QUARK_PC_CLIENT_UA,
+            fileName: String = "",
+            extraHeaders: Map<String, String> = emptyMap()
+        ): PlayableTarget? {
+            if (bodyJson.isBlank()) return null
+            val root = runCatching { json.parseToJsonElement(bodyJson).jsonObject }.getOrNull() ?: return null
+            val status = root["status"]?.jsonPrimitive?.intOrNull ?: 200
+            val code = root["code"]?.jsonPrimitive?.intOrNull ?: 0
+            if (status != 200 || code != 0) return null
+
+            val dataObj = root["data"] as? JsonObject ?: return null
+            val videoList = dataObj["video_list"] as? JsonArray ?: return null
+            val resPriority = listOf("4k", "2k", "super", "high", "normal", "low")
+
+            data class CandidateStream(val resolution: String, val url: String, val format: String)
+
+            val candidates = videoList.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val res = obj.str("resolution").lowercase()
+                val info = obj["video_info"] as? JsonObject ?: return@mapNotNull null
+                val url = info.str("url").trim()
+                if (url.isBlank()) return@mapNotNull null
+                CandidateStream(res, url, info.str("format").lowercase())
+            }
+            if (candidates.isEmpty()) return null
+
+            val best = candidates.minByOrNull { c ->
+                val idx = resPriority.indexOf(c.resolution)
+                if (idx >= 0) idx else Int.MAX_VALUE
+            } ?: candidates.first()
+
+            val mime = if (best.url.contains(".m3u8", ignoreCase = true) || best.format.contains("m3u8")) {
+                "application/x-mpegURL"
+            } else {
+                "video/mp4"
+            }
+            return PlayableTarget(
+                url = best.url,
+                headers = buildPlaybackHeaders(cookie, userAgent, extraHeaders),
+                title = fileName,
+                mimeType = mime
+            )
+        }
+
         internal fun openHttpRangeSeekable(
             httpClient: OkHttpClient,
-            target: PlayableTarget
+            target: PlayableTarget,
+            knownSize: Long = 0L
         ): SeekableStream? {
-            val probeReq = Request.Builder()
-                .url(target.url)
-                .get()
-                .header("Range", "bytes=0-0")
-                .apply { target.headers.forEach { (k, v) -> header(k, v) } }
-                .build()
+            val (size, contentType) = if (knownSize > 0L) {
+                knownSize to (target.mimeType ?: "application/octet-stream")
+            } else {
+                val probeReq = Request.Builder()
+                    .url(target.url)
+                    .get()
+                    .header("Range", "bytes=0-0")
+                    .apply { target.headers.forEach { (k, v) -> header(k, v) } }
+                    .build()
 
-            val (size, contentType) = runCatching {
-                httpClient.newCall(probeReq).execute().use { resp ->
-                    val contentRange = resp.header("Content-Range").orEmpty()
-                    val totalFromRange = contentRange.substringAfter('/', "").trim().toLongOrNull()
-                    val len = totalFromRange ?: resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                    val ct = resp.header("Content-Type") ?: (target.mimeType ?: "application/octet-stream")
-                    len to ct
-                }
-            }.getOrDefault(-1L to (target.mimeType ?: "application/octet-stream"))
+                runCatching {
+                    httpClient.newCall(probeReq).execute().use { resp ->
+                        val contentRange = resp.header("Content-Range").orEmpty()
+                        val totalFromRange = contentRange.substringAfter('/', "").trim().toLongOrNull()
+                        val len = totalFromRange ?: resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                        val ct = resp.header("Content-Type") ?: (target.mimeType ?: "application/octet-stream")
+                        len to ct
+                    }
+                }.getOrDefault(-1L to (target.mimeType ?: "application/octet-stream"))
+            }
 
             if (size <= 0L) return null
 

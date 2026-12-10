@@ -1,5 +1,7 @@
 package io.github.cinevault.player.ui.screens.settings
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -19,21 +21,37 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -47,11 +65,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import coil.compose.AsyncImage
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,6 +90,7 @@ import io.github.cinevault.player.data.model.HdrOutputMode
 import io.github.cinevault.player.data.model.SubtitleStyleConfig
 import io.github.cinevault.player.data.model.SubtitleVisualStyle
 import io.github.cinevault.player.data.model.UpdateDownloadRoute
+import io.github.cinevault.player.data.scraper.VaultPosterRecord
 import io.github.cinevault.player.data.sync.AppCacheStats
 import io.github.cinevault.player.data.update.AppUpdateUiState
 import io.github.cinevault.player.player.formatDuration
@@ -140,9 +165,12 @@ fun SettingsScreen(
     onClearProgress: () -> Unit,
     onLoadCacheStats: suspend () -> AppCacheStats = { AppCacheStats() },
     onClearMediaCaches: suspend () -> Long = { 0L },
+    onLoadPosterVault: suspend () -> List<VaultPosterRecord> = { emptyList() },
+    onDeletePosterVaultEntries: suspend (Collection<String>) -> Long = { 0L },
     onExportBackup: () -> Unit = {},
     onImportBackup: () -> Unit = {},
     onSyncWebDav: suspend () -> Result<String>,
+    onTestTmdbConnection: suspend (AppSettings) -> Result<String> = { Result.failure(IllegalStateException("未配置测试通道")) },
     onCheckUpdates: () -> Unit,
     onSubPageStateChanged: (Boolean) -> Unit
 ) {
@@ -159,9 +187,12 @@ fun SettingsScreen(
             onClearProgress = onClearProgress,
             onLoadCacheStats = onLoadCacheStats,
             onClearMediaCaches = onClearMediaCaches,
+            onLoadPosterVault = onLoadPosterVault,
+            onDeletePosterVaultEntries = onDeletePosterVaultEntries,
             onExportBackup = onExportBackup,
             onImportBackup = onImportBackup,
             onSyncWebDav = onSyncWebDav,
+            onTestTmdbConnection = onTestTmdbConnection,
             onCheckUpdates = onCheckUpdates
         )
     } else {
@@ -177,9 +208,12 @@ fun SettingsScreen(
             onClearProgress = onClearProgress,
             onLoadCacheStats = onLoadCacheStats,
             onClearMediaCaches = onClearMediaCaches,
+            onLoadPosterVault = onLoadPosterVault,
+            onDeletePosterVaultEntries = onDeletePosterVaultEntries,
             onExportBackup = onExportBackup,
             onImportBackup = onImportBackup,
             onSyncWebDav = onSyncWebDav,
+            onTestTmdbConnection = onTestTmdbConnection,
             onCheckUpdates = onCheckUpdates,
             onSubPageStateChanged = onSubPageStateChanged
         )
@@ -203,9 +237,12 @@ private fun PhoneSettingsScreen(
     onClearProgress: () -> Unit,
     onLoadCacheStats: suspend () -> AppCacheStats,
     onClearMediaCaches: suspend () -> Long,
+    onLoadPosterVault: suspend () -> List<VaultPosterRecord>,
+    onDeletePosterVaultEntries: suspend (Collection<String>) -> Long,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
     onSyncWebDav: suspend () -> Result<String>,
+    onTestTmdbConnection: suspend (AppSettings) -> Result<String>,
     onCheckUpdates: () -> Unit,
     onSubPageStateChanged: (Boolean) -> Unit
 ) {
@@ -379,8 +416,13 @@ private fun PhoneSettingsScreen(
                     item { LumoFlatSectionTitle("片库与同步") }
                     item {
                         LumoFlatRow(
-                            title = "TMDB 刮削配置",
-                            trailingValue = if (settings.tmdbApiKey.isNotBlank()) "已配置" else "BYOK",
+                            title = "TMDB 刮削与单集剧照",
+                            subtitle = "自定义个人 Key 与国内中转地址",
+                            trailingValue = when {
+                                settings.hasCustomTmdbMirror -> "自定义中转"
+                                settings.tmdbApiKey.isNotBlank() -> "已配置"
+                                else -> "未配置"
+                            },
                             onClick = { route = PhoneSettingsRoute.SCRAPER_TMDB }
                         )
                     }
@@ -438,21 +480,45 @@ private fun PhoneSettingsScreen(
                         )
                     }
 
-                    item { LumoFlatSectionTitle("画面") }
+                    item { LumoFlatSectionTitle("画面（分模式独立保存）") }
                     item {
-                        LumoFlatRow(
-                            title = "画面比例",
-                            trailingValue = AspectMode.fromString(settings.defaultAspectMode).label,
-                            onClick = {
-                                val modes = AspectMode.PRIMARY_MODES
-                                pickerState = PickerSpec(
-                                    title = "画面比例",
-                                    options = modes.map { it.label },
-                                    selectedIndex = modes.indexOf(AspectMode.fromString(settings.defaultAspectMode)).coerceAtLeast(0),
-                                    onSelect = { idx -> onUpdate { it.copy(defaultAspectMode = modes[idx].name) } }
-                                )
-                            }
-                        )
+                        var editingExternalDisplay by remember { mutableStateOf(false) }
+                        val activeAspect = settings.effectiveAspectMode(editingExternalDisplay)
+                        val activeScale = settings.effectiveVideoScale(editingExternalDisplay)
+                        val modeLabel = if (editingExternalDisplay) "外接输出" else "普通 / 镜像"
+
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            SettingsDisplayProfileSwitcher(
+                                editingExternal = editingExternalDisplay,
+                                onSelectExternal = { editingExternalDisplay = it }
+                            )
+                            AspectLivePreviewCard(
+                                aspectMode = activeAspect,
+                                videoScale = activeScale,
+                                modeBadge = modeLabel
+                            )
+                            LumoFlatRow(
+                                title = "画面比例",
+                                trailingValue = activeAspect.label,
+                                onClick = {
+                                    val modes = AspectMode.entries
+                                    pickerState = PickerSpec(
+                                        title = "画面比例 ($modeLabel)",
+                                        options = modes.map { it.label },
+                                        selectedIndex = modes.indexOf(activeAspect).coerceAtLeast(0),
+                                        onSelect = { idx ->
+                                            onUpdate { it.withDisplayProfile(editingExternalDisplay, aspectMode = modes[idx]) }
+                                        }
+                                    )
+                                }
+                            )
+                            VideoScaleControlBlock(
+                                videoScale = activeScale,
+                                onScaleChange = { scale ->
+                                    onUpdate { it.withDisplayProfile(editingExternalDisplay, videoScale = scale) }
+                                }
+                            )
+                        }
                     }
                     item {
                         LumoFlatRow(
@@ -499,6 +565,8 @@ private fun PhoneSettingsScreen(
                             onRequestPicker = { pickerState = it },
                             onLoadCacheStats = onLoadCacheStats,
                             onClearMediaCaches = onClearMediaCaches,
+                            onLoadPosterVault = onLoadPosterVault,
+                            onDeletePosterVaultEntries = onDeletePosterVaultEntries,
                             onExportBackup = onExportBackup,
                             onImportBackup = onImportBackup,
                             onClearProgress = onClearProgress
@@ -508,11 +576,22 @@ private fun PhoneSettingsScreen(
 
                 PhoneSettingsRoute.SUBTITLE_STYLE -> {
                     item {
+                        var editingExternalSub by remember { mutableStateOf(false) }
+                        val activeSubStyle = settings.effectiveSubtitleStyle(editingExternalSub)
                         Spacer(Modifier.height(6.dp))
-                        SubtitleLivePreviewCard(style = settings.subtitleStyle)
+                        SettingsDisplayProfileSwitcher(
+                            editingExternal = editingExternalSub,
+                            onSelectExternal = { editingExternalSub = it }
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        SubtitleLivePreviewCard(
+                            style = activeSubStyle,
+                            modeBadge = if (editingExternalSub) "外接输出" else "普通 / 镜像"
+                        )
                         Spacer(Modifier.height(14.dp))
                         SubtitleStyleControlsColumn(
                             settings = settings,
+                            editingExternal = editingExternalSub,
                             onUpdate = onUpdate,
                             onRequestPicker = { pickerState = it }
                         )
@@ -531,7 +610,14 @@ private fun PhoneSettingsScreen(
                 }
 
                 PhoneSettingsRoute.SCRAPER_TMDB -> {
-                    item { ScraperTmdbSection(settings = settings, onUpdate = onUpdate, onRescanAll = onRescanAll) }
+                    item {
+                        ScraperTmdbSection(
+                            settings = settings,
+                            onUpdate = onUpdate,
+                            onRescanAll = onRescanAll,
+                            onTestTmdbConnection = onTestTmdbConnection
+                        )
+                    }
                 }
 
                 PhoneSettingsRoute.WEBDAV_SYNC -> {
@@ -582,9 +668,12 @@ private fun TabletSettingsScreen(
     onClearProgress: () -> Unit,
     onLoadCacheStats: suspend () -> AppCacheStats,
     onClearMediaCaches: suspend () -> Long,
+    onLoadPosterVault: suspend () -> List<VaultPosterRecord>,
+    onDeletePosterVaultEntries: suspend (Collection<String>) -> Long,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
     onSyncWebDav: suspend () -> Result<String>,
+    onTestTmdbConnection: suspend (AppSettings) -> Result<String>,
     onCheckUpdates: () -> Unit
 ) {
     val ext = LocalCineVaultColors.current
@@ -727,14 +816,22 @@ private fun TabletSettingsScreen(
                 TabletSettingsTab.SUBTITLE_AUDIO -> {
                     // Exact Lumo UI v2 Page 8: Left Controls + Right Live `字幕预览`
                     item {
+                        var editingExternalSub by remember { mutableStateOf(false) }
+                        val activeSubStyle = settings.effectiveSubtitleStyle(editingExternalSub)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(32.dp),
                             verticalAlignment = Alignment.Top
                         ) {
                             Column(modifier = Modifier.weight(1.35f)) {
+                                SettingsDisplayProfileSwitcher(
+                                    editingExternal = editingExternalSub,
+                                    onSelectExternal = { editingExternalSub = it }
+                                )
+                                Spacer(Modifier.height(14.dp))
                                 SubtitleStyleControlsColumn(
                                     settings = settings,
+                                    editingExternal = editingExternalSub,
                                     onUpdate = onUpdate,
                                     onRequestPicker = { pickerState = it }
                                 )
@@ -742,22 +839,33 @@ private fun TabletSettingsScreen(
                             Column(modifier = Modifier.weight(0.95f)) {
                                 Text("字幕预览", color = ext.textSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                                 Spacer(Modifier.height(10.dp))
-                                SubtitleLivePreviewCard(style = settings.subtitleStyle)
+                                SubtitleLivePreviewCard(
+                                    style = activeSubStyle,
+                                    modeBadge = if (editingExternalSub) "外接输出" else "普通 / 镜像"
+                                )
                             }
                         }
                     }
                 }
 
                 TabletSettingsTab.PLAYER -> {
-                    // Exact Lumo UI v2 Page 9: Visual Aspect Cards + Decode/Output + Network/Cache + Live `画面预览`
+                    // Exact Lumo UI v2 Page 9: Visual Aspect Cards + Scale + Decode/Output + Live `画面预览`
                     item {
-                        val currentAspect = AspectMode.fromString(settings.defaultAspectMode)
+                        var editingExternalDisplay by remember { mutableStateOf(false) }
+                        val currentAspect = settings.effectiveAspectMode(editingExternalDisplay)
+                        val currentScale = settings.effectiveVideoScale(editingExternalDisplay)
+                        val modeLabel = if (editingExternalDisplay) "外接输出" else "普通 / 镜像"
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(32.dp),
                             verticalAlignment = Alignment.Top
                         ) {
                             Column(modifier = Modifier.weight(1.35f)) {
+                                SettingsDisplayProfileSwitcher(
+                                    editingExternal = editingExternalDisplay,
+                                    onSelectExternal = { editingExternalDisplay = it }
+                                )
+                                Spacer(Modifier.height(14.dp))
                                 Text("画面比例", color = ext.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
                                 Spacer(Modifier.height(12.dp))
                                 Row(
@@ -772,7 +880,9 @@ private fun TabletSettingsScreen(
                                             else -> LumoIconType.ASPECT_FILL
                                         }
                                         Surface(
-                                            onClick = { onUpdate { it.copy(defaultAspectMode = mode.name) } },
+                                            onClick = {
+                                                onUpdate { it.withDisplayProfile(editingExternalDisplay, aspectMode = mode) }
+                                            },
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(76.dp),
@@ -805,8 +915,31 @@ private fun TabletSettingsScreen(
                                         }
                                     }
                                 }
+                                Spacer(Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    AspectMode.entries.filter { it !in AspectMode.PRIMARY_MODES }.forEach { mode ->
+                                        SettingsQuickChip(
+                                            label = mode.label,
+                                            selected = currentAspect == mode,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            onUpdate { it.withDisplayProfile(editingExternalDisplay, aspectMode = mode) }
+                                        }
+                                    }
+                                }
 
-                                Spacer(Modifier.height(22.dp))
+                                Spacer(Modifier.height(14.dp))
+                                VideoScaleControlBlock(
+                                    videoScale = currentScale,
+                                    onScaleChange = { scale ->
+                                        onUpdate { it.withDisplayProfile(editingExternalDisplay, videoScale = scale) }
+                                    }
+                                )
+
+                                Spacer(Modifier.height(18.dp))
                                 Text("解码与输出", color = ext.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
                                 Spacer(Modifier.height(6.dp))
                                 HorizontalDivider(thickness = 0.7.dp, color = ext.hairline)
@@ -876,7 +1009,11 @@ private fun TabletSettingsScreen(
                             Column(modifier = Modifier.weight(0.95f)) {
                                 Text("画面预览", color = ext.textSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                                 Spacer(Modifier.height(10.dp))
-                                AspectLivePreviewCard(aspectMode = currentAspect)
+                                AspectLivePreviewCard(
+                                    aspectMode = currentAspect,
+                                    videoScale = currentScale,
+                                    modeBadge = modeLabel
+                                )
                             }
                         }
                     }
@@ -891,6 +1028,8 @@ private fun TabletSettingsScreen(
                                 onRequestPicker = { pickerState = it },
                                 onLoadCacheStats = onLoadCacheStats,
                                 onClearMediaCaches = onClearMediaCaches,
+                                onLoadPosterVault = onLoadPosterVault,
+                                onDeletePosterVaultEntries = onDeletePosterVaultEntries,
                                 onExportBackup = onExportBackup,
                                 onImportBackup = onImportBackup,
                                 onClearProgress = onClearProgress
@@ -924,7 +1063,12 @@ private fun TabletSettingsScreen(
                             modifier = Modifier.widthIn(max = 680.dp),
                             verticalArrangement = Arrangement.spacedBy(20.dp)
                         ) {
-                            ScraperTmdbSection(settings = settings, onUpdate = onUpdate, onRescanAll = onRescanAll)
+                            ScraperTmdbSection(
+                                settings = settings,
+                                onUpdate = onUpdate,
+                                onRescanAll = onRescanAll,
+                                onTestTmdbConnection = onTestTmdbConnection
+                            )
                             WebDavSyncSection(settings = settings, onUpdate = onUpdate, onSyncWebDav = onSyncWebDav)
                             AboutComplianceSection(
                                 settings = settings,
@@ -965,6 +1109,7 @@ private fun TabletSettingsScreen(
                     TabletSettingsTab.SUBTITLE_AUDIO -> onUpdate {
                         it.copy(
                             subtitleStyle = def.subtitleStyle,
+                            externalSubtitleStyle = def.externalSubtitleStyle,
                             preferredSubLanguage = def.preferredSubLanguage,
                             preferredAudioLanguage = def.preferredAudioLanguage,
                             autoLoadEmbeddedSub = def.autoLoadEmbeddedSub,
@@ -974,6 +1119,9 @@ private fun TabletSettingsScreen(
                     TabletSettingsTab.PLAYER -> onUpdate {
                         it.copy(
                             defaultAspectMode = def.defaultAspectMode,
+                            videoScale = def.videoScale,
+                            externalAspectMode = def.externalAspectMode,
+                            externalVideoScale = def.externalVideoScale,
                             hardwareAccelMode = def.hardwareAccelMode,
                             hardwareDecoding = def.hardwareDecoding,
                             hdrOutputMode = def.hdrOutputMode,
@@ -1182,13 +1330,137 @@ private fun PlaybackDemoPreviewCard(seekStepSec: Int) {
 }
 
 @Composable
+private fun SettingsDisplayProfileSwitcher(
+    editingExternal: Boolean,
+    onSelectExternal: (Boolean) -> Unit
+) {
+    val ext = LocalCineVaultColors.current
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        LumoSegmentedBar(
+            options = listOf("普通 / 镜像模式", "外接输出模式"),
+            selectedIndex = if (editingExternal) 1 else 0,
+            onSelect = { onSelectExternal(it == 1) }
+        )
+        Text(
+            text = if (editingExternal) {
+                "独立保存，仅在连接 DP / HDMI 外接显示器独立输出时自动生效。"
+            } else {
+                "独立保存，适用于手机直看与系统镜像模式，与外接输出互不干扰。"
+            },
+            color = ext.textSecondary,
+            fontSize = 11.5.sp,
+            lineHeight = 16.sp
+        )
+    }
+}
+
+@Composable
+private fun SettingsMiniStepButton(label: String, onClick: () -> Unit) {
+    val ext = LocalCineVaultColors.current
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.size(width = 28.dp, height = 24.dp),
+        shape = RoundedCornerShape(7.dp),
+        color = ext.pillTrack,
+        border = BorderStroke(1.dp, ext.cardBorder)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(label, color = ext.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun SettingsQuickChip(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val ext = LocalCineVaultColors.current
+    Surface(
+        onClick = onClick,
+        modifier = modifier.height(29.dp),
+        shape = RoundedCornerShape(8.dp),
+        color = if (selected) ext.tintedBg else ext.pillTrack,
+        border = BorderStroke(if (selected) 1.3.dp else 1.dp, if (selected) ext.accent else ext.cardBorder)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                color = if (selected) ext.textPrimary else ext.textSecondary,
+                fontSize = 11.5.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+            )
+        }
+    }
+}
+
+@Composable
+private fun VideoScaleControlBlock(
+    videoScale: Float,
+    onScaleChange: (Float) -> Unit
+) {
+    val ext = LocalCineVaultColors.current
+    val clamped = videoScale.coerceIn(0.50f, 1.50f)
+    val scalePct = (clamped * 100f).roundToInt()
+
+    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text("画面大小", color = ext.textPrimary, fontSize = 14.5.sp, modifier = Modifier.weight(1f))
+            Text(
+                text = "$scalePct%",
+                color = ext.iconAccent,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace
+            )
+            SettingsMiniStepButton("−") {
+                onScaleChange((clamped - 0.05f).coerceIn(0.50f, 1.50f))
+            }
+            SettingsMiniStepButton("+") {
+                onScaleChange((clamped + 0.05f).coerceIn(0.50f, 1.50f))
+            }
+        }
+        LumoContinuousSlider(
+            value = clamped,
+            valueRange = 0.50f..1.50f,
+            onValueChange = { raw ->
+                val snapped = if (abs(raw - 1.0f) < 0.018f) 1.0f else raw
+                onScaleChange(snapped)
+            }
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf(0.75f, 0.90f, 1.00f, 1.10f, 1.25f).forEach { preset ->
+                SettingsQuickChip(
+                    label = "${(preset * 100f).roundToInt()}%",
+                    selected = abs(clamped - preset) < 0.015f,
+                    modifier = Modifier.weight(1f)
+                ) { onScaleChange(preset) }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SubtitleStyleControlsColumn(
     settings: AppSettings,
+    editingExternal: Boolean = false,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
     onRequestPicker: (PickerSpec) -> Unit
 ) {
     val ext = LocalCineVaultColors.current
-    val st = settings.subtitleStyle
+    val st = settings.effectiveSubtitleStyle(editingExternal)
+    val updateTargetStyle: ((SubtitleStyleConfig) -> SubtitleStyleConfig) -> Unit = { transform ->
+        onUpdate { cur ->
+            val currentStyle = cur.effectiveSubtitleStyle(editingExternal)
+            cur.withDisplayProfile(editingExternal, subtitleStyle = transform(currentStyle))
+        }
+    }
     val activeStyle = SubtitleVisualStyle.fromString(st.visualStyle)
     val decoded = remember(st.textColorArgb) { subtitleArgbToHsv3(st.textColorArgb) }
     var heldHue by remember { mutableFloatStateOf(decoded.hue) }
@@ -1225,8 +1497,7 @@ private fun SubtitleStyleControlsColumn(
                     )
                     Surface(
                         onClick = {
-                            onUpdate { cur ->
-                                val s = cur.subtitleStyle
+                            updateTargetStyle { s ->
                                 val nextColor = when (preset) {
                                     SubtitleVisualStyle.PURE_BLACK, SubtitleVisualStyle.WHITE_BOX, SubtitleVisualStyle.WHITE_STROKE -> 0xFF101014L
                                     SubtitleVisualStyle.BLACK_STROKE, SubtitleVisualStyle.CLASSIC, SubtitleVisualStyle.BORDER_BOX ->
@@ -1238,12 +1509,10 @@ private fun SubtitleStyleControlsColumn(
                                     SubtitleVisualStyle.BORDER_BOX -> 0.60f
                                     SubtitleVisualStyle.CLASSIC -> if (s.backgroundBoxAlpha < 0.05f) 0.45f else s.backgroundBoxAlpha
                                 }
-                                cur.copy(
-                                    subtitleStyle = s.copy(
-                                        visualStyle = preset.name,
-                                        textColorArgb = nextColor,
-                                        backgroundBoxAlpha = nextAlpha
-                                    )
+                                s.copy(
+                                    visualStyle = preset.name,
+                                    textColorArgb = nextColor,
+                                    backgroundBoxAlpha = nextAlpha
                                 )
                             }
                         },
@@ -1292,38 +1561,69 @@ private fun SubtitleStyleControlsColumn(
     Spacer(Modifier.height(6.dp))
     HorizontalDivider(thickness = 0.7.dp, color = ext.hairline)
 
-    // 1. Font Size (12 sp ~ 36 sp continuous)
+    // 1. Font Size (8 sp ~ 72 sp continuous + fine step + quick presets)
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        val sizeSp = st.fontSizeSp.coerceIn(8f, 72f)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             Text("字号", color = ext.textPrimary, fontSize = 14.5.sp, modifier = Modifier.weight(1f))
             Text(
-                text = "${st.fontSizeSp.roundToInt()} sp",
+                text = "${sizeSp.roundToInt()} sp",
                 color = ext.iconAccent,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 fontFamily = FontFamily.Monospace
             )
+            SettingsMiniStepButton("−") {
+                updateTargetStyle { it.copy(fontSizeSp = (sizeSp - 1f).coerceIn(8f, 72f)) }
+            }
+            SettingsMiniStepButton("+") {
+                updateTargetStyle { it.copy(fontSizeSp = (sizeSp + 1f).coerceIn(8f, 72f)) }
+            }
         }
         LumoContinuousSlider(
-            value = st.fontSizeSp.coerceIn(12f, 36f),
-            valueRange = 12f..36f,
+            value = sizeSp,
+            valueRange = 8f..72f,
             onValueChange = { sz ->
-                onUpdate { it.copy(subtitleStyle = it.subtitleStyle.copy(fontSizeSp = sz)) }
+                updateTargetStyle { it.copy(fontSizeSp = sz) }
             }
         )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf(14f, 20f, 28f, 40f, 56f).forEach { preset ->
+                SettingsQuickChip(
+                    label = "${preset.roundToInt()}sp",
+                    selected = abs(sizeSp - preset) < 1.1f,
+                    modifier = Modifier.weight(1f)
+                ) { updateTargetStyle { it.copy(fontSizeSp = preset) } }
+            }
+        }
     }
     HorizontalDivider(thickness = 0.7.dp, color = ext.hairline)
 
     // 2. Subtitle Vertical Position (0% bottom black bar ~ 100% top black bar — allows leaving video region!)
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        val padDp = st.bottomPaddingDp.coerceIn(0f, 200f)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             Text("字幕位置（可移出画面）", color = ext.textPrimary, fontSize = 14.5.sp, modifier = Modifier.weight(1f))
             Text(
-                text = formatSubtitlePosLabel(st.bottomPaddingDp),
+                text = formatSubtitlePosLabel(padDp),
                 color = ext.iconAccent,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold
             )
+            SettingsMiniStepButton("−") {
+                updateTargetStyle { it.copy(bottomPaddingDp = (padDp - 4f).coerceIn(0f, 200f)) }
+            }
+            SettingsMiniStepButton("+") {
+                updateTargetStyle { it.copy(bottomPaddingDp = (padDp + 4f).coerceIn(0f, 200f)) }
+            }
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1332,14 +1632,23 @@ private fun SubtitleStyleControlsColumn(
         ) {
             Text("底边", color = ext.textSecondary, fontSize = 11.sp)
             LumoContinuousSlider(
-                value = st.bottomPaddingDp.coerceIn(0f, 200f),
+                value = padDp,
                 valueRange = 0f..200f,
                 onValueChange = { pad ->
-                    onUpdate { it.copy(subtitleStyle = it.subtitleStyle.copy(bottomPaddingDp = pad)) }
+                    updateTargetStyle { it.copy(bottomPaddingDp = pad) }
                 },
                 modifier = Modifier.weight(1f)
             )
             Text("顶边", color = ext.textSecondary, fontSize = 11.sp)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf("底边" to 0f, "偏下" to 24f, "居中" to 100f, "顶边" to 192f).forEach { (label, targetDp) ->
+                SettingsQuickChip(
+                    label = label,
+                    selected = abs(padDp - targetDp) < 6f,
+                    modifier = Modifier.weight(1f)
+                ) { updateTargetStyle { it.copy(bottomPaddingDp = targetDp) } }
+            }
         }
     }
     HorizontalDivider(thickness = 0.7.dp, color = ext.hairline)
@@ -1362,7 +1671,7 @@ private fun SubtitleStyleControlsColumn(
                         .background(Color(swArgb))
                         .border(if (isMatch) 2.dp else 1.dp, if (isMatch) ext.accent else ext.cardBorder, CircleShape)
                         .clickable {
-                            onUpdate { it.copy(subtitleStyle = it.subtitleStyle.copy(textColorArgb = swArgb)) }
+                            updateTargetStyle { it.copy(textColorArgb = swArgb) }
                         }
                 )
             }
@@ -1383,7 +1692,7 @@ private fun SubtitleStyleControlsColumn(
                 heldVal = v
                 val targetSat = if (decoded.saturation < 0.12f && v > 0.15f) 0.78f else decoded.saturation
                 val argb = subtitleHsvToArgb(h, targetSat, v)
-                onUpdate { it.copy(subtitleStyle = it.subtitleStyle.copy(textColorArgb = argb)) }
+                updateTargetStyle { it.copy(textColorArgb = argb) }
             }
         )
         Spacer(Modifier.height(6.dp))
@@ -1400,7 +1709,7 @@ private fun SubtitleStyleControlsColumn(
                 thumbColor = currentTextColor,
                 onValueChange = { s ->
                     val argb = subtitleHsvToArgb(heldHue, s, heldVal)
-                    onUpdate { it.copy(subtitleStyle = it.subtitleStyle.copy(textColorArgb = argb)) }
+                    updateTargetStyle { it.copy(textColorArgb = argb) }
                 },
                 modifier = Modifier.weight(1f)
             )
@@ -1433,7 +1742,7 @@ private fun SubtitleStyleControlsColumn(
             value = st.backgroundBoxAlpha.coerceIn(0f, 1f),
             valueRange = 0f..1f,
             onValueChange = { alpha ->
-                onUpdate { it.copy(subtitleStyle = it.subtitleStyle.copy(backgroundBoxAlpha = alpha)) }
+                updateTargetStyle { it.copy(backgroundBoxAlpha = alpha) }
             }
         )
     }
@@ -1497,10 +1806,13 @@ private fun SubtitleStyleControlsColumn(
 }
 
 @Composable
-private fun SubtitleLivePreviewCard(style: SubtitleStyleConfig) {
+private fun SubtitleLivePreviewCard(
+    style: SubtitleStyleConfig,
+    modeBadge: String? = null
+) {
     val ext = LocalCineVaultColors.current
     val visual = SubtitleVisualStyle.fromString(style.visualStyle)
-    val previewSp = (style.fontSizeSp * 0.70f).coerceIn(9.5f, 25f).sp
+    val previewSp = (style.fontSizeSp * 0.56f).coerceIn(6.5f, 36f).sp
     val posFrac = (style.bottomPaddingDp / 200f).coerceIn(0f, 1f)
     val verticalBias = 1.0f - posFrac * 2.0f
     val alphaPct = (style.backgroundBoxAlpha.coerceIn(0f, 1f) * 100f).roundToInt()
@@ -1518,6 +1830,7 @@ private fun SubtitleLivePreviewCard(style: SubtitleStyleConfig) {
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)
                     .background(Color.Black)
+                    .clipToBounds()
             ) {
                 CinemaArtwork(
                     imageUrl = null,
@@ -1541,8 +1854,9 @@ private fun SubtitleLivePreviewCard(style: SubtitleStyleConfig) {
                 )
             }
             Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                val modePrefix = if (!modeBadge.isNullOrBlank()) "[$modeBadge] " else ""
                 Text(
-                    text = "${visual.label} · ${style.fontSizeSp.roundToInt()} sp · ${formatArgbHex(style.textColorArgb)}",
+                    text = "$modePrefix${visual.label} · ${style.fontSizeSp.roundToInt()} sp · ${formatArgbHex(style.textColorArgb)}",
                     color = ext.textPrimary,
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold
@@ -1559,13 +1873,20 @@ private fun SubtitleLivePreviewCard(style: SubtitleStyleConfig) {
 }
 
 @Composable
-private fun AspectLivePreviewCard(aspectMode: AspectMode) {
+private fun AspectLivePreviewCard(
+    aspectMode: AspectMode,
+    videoScale: Float = 1.0f,
+    modeBadge: String? = null
+) {
     val ext = LocalCineVaultColors.current
+    val clampedScale = videoScale.coerceIn(0.50f, 1.50f)
+    val scalePct = (clampedScale * 100f).roundToInt()
     val desc = when (aspectMode) {
         AspectMode.FIT -> "完整显示画面，保留原始比例。"
         AspectMode.ORIGINAL -> "按源分辨率居中展示，不拉伸裁切。"
         AspectMode.FILL -> "铺满整个屏幕区域，轻微裁切边缘。"
-        else -> "使用自定义比例适配屏幕。"
+        AspectMode.ZOOM -> "等比放大裁切黑边，铺满全屏。"
+        else -> "使用 ${aspectMode.label} 自定义比例适配屏幕。"
     }
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -1578,12 +1899,15 @@ private fun AspectLivePreviewCard(aspectMode: AspectMode) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)
-                    .background(Color.Black),
+                    .background(Color.Black)
+                    .clipToBounds(),
                 contentAlignment = Alignment.Center
             ) {
                 val frameModifier = when (aspectMode) {
                     AspectMode.FIT -> Modifier.fillMaxWidth().fillMaxHeight(0.84f)
                     AspectMode.ORIGINAL -> Modifier.fillMaxWidth(0.76f).fillMaxHeight(0.66f)
+                    AspectMode.RATIO_4_3 -> Modifier.fillMaxWidth(0.78f).fillMaxHeight(0.92f)
+                    AspectMode.RATIO_21_9 -> Modifier.fillMaxWidth().fillMaxHeight(0.64f)
                     else -> Modifier.fillMaxSize()
                 }
                 CinemaArtwork(
@@ -1591,11 +1915,20 @@ private fun AspectLivePreviewCard(aspectMode: AspectMode) {
                     title = "山谷预览",
                     isSeries = false,
                     variantOverride = 3,
-                    modifier = frameModifier
+                    modifier = frameModifier.graphicsLayer {
+                        scaleX = clampedScale
+                        scaleY = clampedScale
+                    }
                 )
             }
             Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                Text(aspectMode.label, color = ext.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                val modePrefix = if (!modeBadge.isNullOrBlank()) "[$modeBadge] " else ""
+                Text(
+                    text = "$modePrefix${aspectMode.label} · 画面大小 $scalePct%",
+                    color = ext.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
                 Spacer(Modifier.height(3.dp))
                 Text(desc, color = ext.textSecondary, fontSize = 12.sp)
             }
@@ -1773,20 +2106,259 @@ private fun MiniThemeMockup(dark: Boolean, modifier: Modifier = Modifier) {
 private fun ScraperTmdbSection(
     settings: AppSettings,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
-    onRescanAll: () -> Unit
+    onRescanAll: () -> Unit,
+    onTestTmdbConnection: suspend (AppSettings) -> Result<String>
 ) {
     val ext = LocalCineVaultColors.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val metaLangs = listOf("zh-CN" to "简中", "zh-TW" to "繁中", "en-US" to "EN")
     val metaIdx = metaLangs.indexOfFirst { it.first == settings.metadataLanguage }.coerceAtLeast(0)
 
+    var draftApiKey by remember(settings.tmdbApiKey) { mutableStateOf(settings.tmdbApiKey) }
+    var draftApiBaseUrl by remember(settings.tmdbApiBaseUrl) { mutableStateOf(settings.tmdbApiBaseUrl) }
+    var draftImageBaseUrl by remember(settings.tmdbImageBaseUrl) { mutableStateOf(settings.tmdbImageBaseUrl) }
+    var showKeyPlain by remember { mutableStateOf(false) }
+    var showAdvancedMirror by remember { mutableStateOf(settings.hasCustomTmdbMirror) }
+
+    var testing by remember { mutableStateOf(false) }
+    var testResultMsg by remember { mutableStateOf<String?>(null) }
+    var testResultOk by remember { mutableStateOf(false) }
+
+    val normalizedDraftApiBase = draftApiBaseUrl.trim().ifBlank { "https://api.themoviedb.org/3" }
+    val normalizedDraftImgBase = draftImageBaseUrl.trim().ifBlank { "https://image.tmdb.org/t/p" }
+    val hasUnsavedChanges = draftApiKey.trim() != settings.tmdbApiKey.trim() ||
+        normalizedDraftApiBase != settings.tmdbApiBaseUrl.trim() ||
+        normalizedDraftImgBase != settings.tmdbImageBaseUrl.trim()
+
+    fun buildDraftSettings(): AppSettings = settings.copy(
+        tmdbApiKey = draftApiKey.trim(),
+        tmdbApiBaseUrl = normalizedDraftApiBase,
+        tmdbImageBaseUrl = normalizedDraftImgBase
+    )
+
+    fun saveDraft() {
+        val next = buildDraftSettings()
+        onUpdate {
+            it.copy(
+                tmdbApiKey = next.tmdbApiKey,
+                tmdbApiBaseUrl = next.tmdbApiBaseUrl,
+                tmdbImageBaseUrl = next.tmdbImageBaseUrl
+            )
+        }
+        Toast.makeText(
+            context,
+            if (next.hasTmdbAccess) "已保存 TMDB 配置，进入剧集详情将自动匹配单集剧照" else "已保存（当前未配置 TMDB Key）",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
     Column {
+        GroupedSectionHeader("TMDB 账号密钥（仅保存在本机）")
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = ext.card,
+            border = BorderStroke(0.8.dp, ext.cardBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "API Key / 读访问令牌",
+                        color = ext.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "粘贴",
+                        color = ext.iconAccent,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+                                if (clipText.isNotEmpty()) {
+                                    draftApiKey = clipText
+                                    testResultMsg = null
+                                } else {
+                                    Toast.makeText(context, "剪贴板为空", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                    if (draftApiKey.isNotEmpty()) {
+                        Text(
+                            text = "清空",
+                            color = ext.textSecondary,
+                            fontSize = 12.5.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    draftApiKey = ""
+                                    testResultMsg = null
+                                }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = draftApiKey,
+                    onValueChange = {
+                        draftApiKey = it.replace("\n", "").trim()
+                        testResultMsg = null
+                    },
+                    placeholder = {
+                        Text(
+                            text = "粘贴在 themoviedb.org 申请的 API 密钥或令牌",
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    visualTransformation = if (showKeyPlain) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showKeyPlain = !showKeyPlain }) {
+                            Icon(
+                                imageVector = if (showKeyPlain) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showKeyPlain) "隐藏密钥" else "显示密钥",
+                                tint = ext.textSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text(
+                    text = "支持 32 位 v3 API 密钥或 eyJ 开头的 v4 读访问令牌，填任意一个即可。",
+                    color = ext.textSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp
+                )
+
+                // Primary Save CTA (same visual feel as Adding a Video Source!)
+                Surface(
+                    onClick = { saveDraft() },
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (hasUnsavedChanges) ext.accent else ext.tintedBg,
+                    modifier = Modifier.fillMaxWidth().height(46.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (hasUnsavedChanges) "保存配置" else "已保存（点此再次保存）",
+                            color = if (hasUnsavedChanges) Color.White else ext.iconAccent,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        onClick = {
+                            if (!testing) {
+                                scope.launch {
+                                    testing = true
+                                    testResultMsg = null
+                                    val res = onTestTmdbConnection(buildDraftSettings())
+                                    res.onSuccess { msg ->
+                                        testResultOk = true
+                                        testResultMsg = msg
+                                    }.onFailure { err ->
+                                        testResultOk = false
+                                        testResultMsg = err.message ?: "连接失败"
+                                    }
+                                    testing = false
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = ext.pillTrack,
+                        border = BorderStroke(0.9.dp, ext.cardBorder),
+                        modifier = Modifier.weight(1f).height(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = if (testing) "测试中…" else "测试连接",
+                                color = ext.textPrimary,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            if (hasUnsavedChanges) saveDraft()
+                            onRescanAll()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = ext.pillTrack,
+                        border = BorderStroke(0.9.dp, ext.cardBorder),
+                        modifier = Modifier.weight(1.15f).height(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "立即补全剧照",
+                                color = ext.iconAccent,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                testResultMsg?.let { msg ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (testResultOk) Color(0xFF10B981).copy(alpha = 0.14f) else Color(0xFFEF4444).copy(alpha = 0.14f),
+                        border = BorderStroke(
+                            0.8.dp,
+                            if (testResultOk) Color(0xFF10B981).copy(alpha = 0.40f) else Color(0xFFEF4444).copy(alpha = 0.40f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = msg,
+                            color = if (testResultOk) Color(0xFF10B981) else Color(0xFFEF4444),
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
         GroupedSectionHeader("刮削策略")
         GroupedCard {
             SettingsSwitchRow(
                 title = "自动联网匹配海报（免配置）",
-                subtitle = "自动匹配公开影视/番剧海报；未命中或无网时自动从视频截帧",
+                subtitle = "优先国内高速影视/番剧源；未命中或离线时自动从视频截帧",
                 checked = settings.autoFetchOnlinePosters,
                 onCheckedChange = { v -> onUpdate { it.copy(autoFetchOnlinePosters = v) } }
+            )
+            GroupedHairline()
+            SettingsSwitchRow(
+                title = "自动拉取 TMDB 单集 16:9 剧照与集名",
+                subtitle = "保存 API Key 后，进剧集详情页自动补全每集官方剧照与标题",
+                checked = settings.autoFetchTmdbEpisodeStills,
+                onCheckedChange = { v -> onUpdate { it.copy(autoFetchTmdbEpisodeStills = v) } }
             )
             GroupedHairline()
             SettingsSwitchRow(
@@ -1804,48 +2376,102 @@ private fun ScraperTmdbSection(
             )
         }
 
-        GroupedSectionHeader("TMDB API（BYOK 仅本地保存）")
-        GroupedCard {
-            GroupedFormInputRow(
-                label = "API Key",
-                value = settings.tmdbApiKey,
-                onValueChange = { v -> onUpdate { it.copy(tmdbApiKey = v.trim()) } },
-                placeholder = "填入个人 v3 Key 或 v4 Token",
-                isPassword = true
-            )
-            GroupedHairline()
-            GroupedFormInputRow(
-                label = "API 地址",
-                value = settings.tmdbApiBaseUrl,
-                onValueChange = { v -> onUpdate { it.copy(tmdbApiBaseUrl = v.trim()) } },
-                placeholder = "https://api.themoviedb.org/3"
-            )
-            GroupedHairline()
-            GroupedFormInputRow(
-                label = "图片镜像",
-                value = settings.tmdbImageBaseUrl,
-                onValueChange = { v -> onUpdate { it.copy(tmdbImageBaseUrl = v.trim()) } },
-                placeholder = "https://image.tmdb.org/t/p"
-            )
-        }
-
-        Spacer(Modifier.height(12.dp))
+        // Collapsible Advanced Mirror Section — hidden by default so normal users aren't confused!
+        Spacer(Modifier.height(14.dp))
         Surface(
-            onClick = onRescanAll,
-            shape = RoundedCornerShape(12.dp),
-            color = ext.tintedBg,
-            modifier = Modifier.fillMaxWidth().height(44.dp)
+            shape = RoundedCornerShape(14.dp),
+            color = ext.card,
+            border = BorderStroke(0.8.dp, ext.cardBorder),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Text("应用并刷新全部来源", color = ext.iconAccent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showAdvancedMirror = !showAdvancedMirror }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "高级：自定义反代域名（可选）",
+                            color = ext.textPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = if (settings.hasCustomTmdbMirror) "已配置自定义中转域名" else "手机开代理可直连官方，无需修改",
+                            color = ext.textSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    Icon(
+                        imageVector = if (showAdvancedMirror) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = if (showAdvancedMirror) "收起" else "展开",
+                        tint = ext.textSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                if (showAdvancedMirror) {
+                    HorizontalDivider(thickness = 0.6.dp, color = ext.hairline)
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "仅在无代理且自建了 TMDB 反代中转（如 Cloudflare Workers / VPS）时填写，修改后请点击上方「保存配置」。",
+                            color = ext.textSecondary,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp
+                        )
+                        OutlinedTextField(
+                            value = draftApiBaseUrl,
+                            onValueChange = {
+                                draftApiBaseUrl = it.trim()
+                                testResultMsg = null
+                            },
+                            label = { Text("API 地址（默认官方 /3）", fontSize = 12.sp) },
+                            placeholder = { Text("https://api.themoviedb.org/3", fontSize = 13.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = draftImageBaseUrl,
+                            onValueChange = {
+                                draftImageBaseUrl = it.trim()
+                                testResultMsg = null
+                            },
+                            label = { Text("图片地址（默认官方 /t/p）", fontSize = 12.sp) },
+                            placeholder = { Text("https://image.tmdb.org/t/p", fontSize = 13.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            Text(
+                                text = "恢复官方默认地址",
+                                color = ext.iconAccent,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        draftApiBaseUrl = "https://api.themoviedb.org/3"
+                                        draftImageBaseUrl = "https://image.tmdb.org/t/p"
+                                        testResultMsg = null
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
-        Text(
-            text = "为遵守 TMDB 非商业条款，开源版不硬编码任何密钥。请在 themoviedb.org 申请个人免费 Key 填入上方。",
-            color = ext.textSecondary,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(top = 8.dp)
-        )
     }
 }
 
@@ -2069,6 +2695,8 @@ private fun AppCacheManagementSection(
     onRequestPicker: (PickerSpec) -> Unit,
     onLoadCacheStats: suspend () -> AppCacheStats,
     onClearMediaCaches: suspend () -> Long,
+    onLoadPosterVault: suspend () -> List<VaultPosterRecord>,
+    onDeletePosterVaultEntries: suspend (Collection<String>) -> Long,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
     onClearProgress: () -> Unit
@@ -2077,11 +2705,14 @@ private fun AppCacheManagementSection(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var stats by remember { mutableStateOf<AppCacheStats?>(null) }
+    var vaultRecords by remember { mutableStateOf<List<VaultPosterRecord>?>(null) }
+    var showPosterVaultSheet by remember { mutableStateOf(false) }
     var clearingCache by remember { mutableStateOf(false) }
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         stats = onLoadCacheStats()
+        vaultRecords = onLoadPosterVault()
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -2127,13 +2758,69 @@ private fun AppCacheManagementSection(
             }
         }
 
-        // 2. Local Poster & Frame Cache
-        GroupedSectionHeader("本地图片与截帧缓存")
+        // 2. Permanent Title-Keyed Poster Vault
+        GroupedSectionHeader("永久海报库（按片名保存）")
+        GroupedCard {
+            val recs = vaultRecords
+            val totalVaultBytes = remember(recs) { recs?.sumOf { it.totalBytes } ?: 0L }
+            val orphanedCount = remember(recs) { recs?.count { !it.isInActiveLibrary } ?: 0 }
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "永久本地海报图片",
+                    color = ext.textPrimary,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "所有扫描匹配的海报均以片名为单位永久保存在本地。即使视频源中文件被删除或拔出 U 盘，海报也不会被自动清除，下次重新导入同名影片将直接复用。",
+                    color = ext.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+            }
+            GroupedHairline()
+            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                LumoFlatRow(
+                    title = "已保存影片海报",
+                    trailingValue = when {
+                        recs == null -> "加载中…"
+                        recs.isEmpty() -> "0 部"
+                        else -> "${recs.size} 部 · ${formatFileSize(totalVaultBytes)}"
+                    },
+                    showChevron = false,
+                    onClick = null
+                )
+            }
+            if (orphanedCount > 0) {
+                Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                    LumoFlatRow(
+                        title = "已删视频保留的海报",
+                        trailingValue = "$orphanedCount 部",
+                        showChevron = false,
+                        onClick = null
+                    )
+                }
+            }
+            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                LumoFlatRow(
+                    title = "管理与选择删除海报",
+                    trailingValue = if ((recs?.size ?: 0) > 0) "查看列表" else "空",
+                    showDivider = false,
+                    onClick = { showPosterVaultSheet = true }
+                )
+            }
+        }
+
+        // 3. Temporary Local Poster & Frame Cache
+        GroupedSectionHeader("临时图片与截帧缓存")
         GroupedCard {
             val cur = stats
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 LumoFlatRow(
-                    title = "海报图片缓存",
+                    title = "临时图片缓存",
                     trailingValue = cur?.let { if (it.imageCacheBytes > 0L) formatFileSize(it.imageCacheBytes) else "0 KB" } ?: "计算中…",
                     showChevron = false,
                     onClick = null
@@ -2149,7 +2836,7 @@ private fun AppCacheManagementSection(
             }
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 LumoFlatRow(
-                    title = "总缓存占用",
+                    title = "总临时缓存占用",
                     trailingValue = cur?.let { if (it.totalCacheBytes > 0L) formatFileSize(it.totalCacheBytes) else "0 KB" } ?: "计算中…",
                     showChevron = false,
                     showDivider = false,
@@ -2165,7 +2852,7 @@ private fun AppCacheManagementSection(
                         val freed = onClearMediaCaches()
                         stats = onLoadCacheStats()
                         clearingCache = false
-                        val tip = if (freed > 0L) "已清理缓存，释放 ${formatFileSize(freed)}" else "媒体缓存已清空"
+                        val tip = if (freed > 0L) "已清理临时缓存，释放 ${formatFileSize(freed)}" else "临时缓存已清空"
                         Toast.makeText(context, tip, Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -2176,7 +2863,7 @@ private fun AppCacheManagementSection(
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Text(
-                    text = if (clearingCache) "正在清理缓存…" else "清理图片与截帧缓存（不影响设置与观影记录）",
+                    text = if (clearingCache) "正在清理缓存…" else "清理临时缓存（不影响永久海报库与观影记录）",
                     color = ext.iconAccent,
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold
@@ -2270,6 +2957,332 @@ private fun AppCacheManagementSection(
                 }
             },
             onDismiss = { showClearHistoryConfirm = false }
+        )
+    }
+
+    if (showPosterVaultSheet) {
+        PosterVaultManagerSheet(
+            records = vaultRecords.orEmpty(),
+            onDeleteSelected = { keys ->
+                val freed = onDeletePosterVaultEntries(keys)
+                vaultRecords = onLoadPosterVault()
+                stats = onLoadCacheStats()
+                freed
+            },
+            onDismiss = { showPosterVaultSheet = false }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PosterVaultManagerSheet(
+    records: List<VaultPosterRecord>,
+    onDeleteSelected: suspend (Collection<String>) -> Long,
+    onDismiss: () -> Unit
+) {
+    val ext = LocalCineVaultColors.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var filterMode by remember { mutableIntStateOf(0) } // 0 = 全部, 1 = 仅看已删视频
+    var selectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingDeleteRecords by remember { mutableStateOf<List<VaultPosterRecord>?>(null) }
+    var deleting by remember { mutableStateOf(false) }
+
+    val dateFormatter = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
+    val orphanedCount = remember(records) { records.count { !it.isInActiveLibrary } }
+    val displayed = remember(records, filterMode) {
+        if (filterMode == 1) records.filter { !it.isInActiveLibrary } else records
+    }
+    val totalVaultBytes = remember(records) { records.sumOf { it.totalBytes } }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = ext.canvas
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 380.dp, max = 660.dp)
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Top Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "永久海报库",
+                        color = ext.textPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "按片名永久保存 · 共 ${records.size} 部（${formatFileSize(totalVaultBytes)}）",
+                        color = ext.textSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+                Surface(
+                    onClick = onDismiss,
+                    shape = CircleShape,
+                    color = ext.iconAccent
+                ) {
+                    Text(
+                        text = "完成",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
+            // Filter Pills + Bulk Actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                LumoInlineSegmentedPill(
+                    options = listOf("全部 (${records.size})", "已删视频 ($orphanedCount)"),
+                    selectedIndex = filterMode,
+                    onSelect = {
+                        filterMode = it
+                        selectedKeys = emptySet()
+                    }
+                )
+                Spacer(Modifier.weight(1f))
+                if (displayed.isNotEmpty()) {
+                    val allSelected = displayed.all { it.vaultKey in selectedKeys }
+                    TextButton(
+                        onClick = {
+                            selectedKeys = if (allSelected) {
+                                emptySet()
+                            } else {
+                                displayed.mapTo(HashSet()) { it.vaultKey }
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = if (allSelected) "取消全选" else "全选",
+                            color = ext.iconAccent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            if (selectedKeys.isNotEmpty()) {
+                val chosenRecords = records.filter { it.vaultKey in selectedKeys }
+                val chosenBytes = chosenRecords.sumOf { it.totalBytes }
+                Surface(
+                    onClick = {
+                        if (!deleting && chosenRecords.isNotEmpty()) {
+                            pendingDeleteRecords = chosenRecords
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    color = androidx.compose.material3.MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                    border = BorderStroke(
+                        0.8.dp,
+                        androidx.compose.material3.MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier.fillMaxWidth().height(42.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (deleting) {
+                                "正在删除…"
+                            } else {
+                                "删除所选 ${chosenRecords.size} 部海报（释放 ${formatFileSize(chosenBytes)}）"
+                            },
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.error,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            if (displayed.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (filterMode == 1) "暂无已删视频遗留的海报" else "暂未保存本地海报，扫描新增影片后会自动按片名保存",
+                        color = ext.textSecondary,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 18.dp)
+                ) {
+                    items(displayed, key = { it.vaultKey }) { rec ->
+                        val isSelected = rec.vaultKey in selectedKeys
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isSelected) ext.tintedBg else ext.card,
+                            border = BorderStroke(
+                                width = if (isSelected) 1.1.dp else 0.7.dp,
+                                color = if (isSelected) ext.iconAccent else ext.cardBorder
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedKeys = if (isSelected) {
+                                        selectedKeys - rec.vaultKey
+                                    } else {
+                                        selectedKeys + rec.vaultKey
+                                    }
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                    contentDescription = if (isSelected) "已选中" else "未选中",
+                                    tint = if (isSelected) ext.iconAccent else ext.textSecondary.copy(alpha = 0.65f),
+                                    modifier = Modifier.size(21.dp)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .width(40.dp)
+                                        .height(56.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(ext.pillTrack),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (!rec.posterUri.isNullOrBlank()) {
+                                        AsyncImage(
+                                            model = rec.posterUri,
+                                            contentDescription = rec.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    } else {
+                                        Text(
+                                            text = rec.title.take(1),
+                                            color = ext.textSecondary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = rec.title,
+                                            color = ext.textPrimary,
+                                            fontSize = 14.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = if (rec.isInActiveLibrary) {
+                                                Color(0xFF10B981).copy(alpha = 0.14f)
+                                            } else {
+                                                Color(0xFFF59E0B).copy(alpha = 0.16f)
+                                            }
+                                        ) {
+                                            Text(
+                                                text = if (rec.isInActiveLibrary) "在库中" else "视频已移除",
+                                                color = if (rec.isInActiveLibrary) Color(0xFF10B981) else Color(0xFFD97706),
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    val subParts = buildList {
+                                        rec.metadata.year?.let { add(it.toString()) }
+                                        add(formatFileSize(rec.totalBytes))
+                                        if (rec.metadata.savedAt > 0L) {
+                                            add(dateFormatter.format(Date(rec.metadata.savedAt)))
+                                        }
+                                    }
+                                    Text(
+                                        text = subParts.joinToString(" · "),
+                                        color = ext.textSecondary,
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { pendingDeleteRecords = listOf(rec) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "删除${rec.title}海报",
+                                        tint = ext.textSecondary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pendingDeleteRecords?.let { targets ->
+        val bytesToFree = targets.sumOf { it.totalBytes }
+        val titlePreview = if (targets.size == 1) {
+            "「${targets.first().title}」"
+        } else {
+            "「${targets.first().title}」等 ${targets.size} 部影片"
+        }
+        LumoConfirmDialog(
+            title = "删除永久海报",
+            message = "确定要永久删除 $titlePreview 的本地海报图片吗？（预计释放 ${formatFileSize(bytesToFree)}）\n\n仅删除海报图片，不会影响视频文件与观看记录。",
+            confirmText = "确认删除",
+            destructive = true,
+            onConfirm = {
+                scope.launch {
+                    deleting = true
+                    val keys = targets.map { it.vaultKey }
+                    val freed = onDeleteSelected(keys)
+                    selectedKeys = selectedKeys - keys.toSet()
+                    deleting = false
+                    Toast.makeText(
+                        context,
+                        "已删除 ${targets.size} 部海报，释放 ${formatFileSize(freed)}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onDismiss = { pendingDeleteRecords = null }
         )
     }
 }

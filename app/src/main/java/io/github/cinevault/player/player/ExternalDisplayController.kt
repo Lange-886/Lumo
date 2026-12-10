@@ -78,12 +78,20 @@ internal fun computeExternalSurfaceSizePx(
     containerH: Int,
     videoW: Int,
     videoH: Int,
-    aspectMode: AspectMode
+    aspectMode: AspectMode,
+    videoScale: Float = 1.0f,
+    isMpvEngine: Boolean = false
 ): Pair<Int, Int> {
     val cw = containerW.coerceAtLeast(1)
     val ch = containerH.coerceAtLeast(1)
-    if (aspectMode == AspectMode.FILL) {
+    if (isMpvEngine) {
+        // libmpv renders video-zoom / aspect / margins natively on GPU so keeping SurfaceView full-screen
+        // prevents double-scaling conflicts and preserves full 0..100% subtitle margin area.
         return cw to ch
+    }
+    val scale = videoScale.coerceIn(0.50f, 1.50f)
+    if (aspectMode == AspectMode.FILL) {
+        return (cw * scale).roundToInt().coerceAtLeast(1) to (ch * scale).roundToInt().coerceAtLeast(1)
     }
     val targetRatio = when (aspectMode) {
         AspectMode.RATIO_16_9 -> 16f / 9f
@@ -95,22 +103,40 @@ internal fun computeExternalSurfaceSizePx(
         AspectMode.FILL -> 16f / 9f
     }
     val containerRatio = cw.toFloat() / ch.toFloat()
-    val (wF, hF) = when (aspectMode) {
+    val (baseW, baseH) = when (aspectMode) {
         AspectMode.ZOOM -> {
             if (targetRatio > containerRatio) (ch * targetRatio) to ch.toFloat()
             else cw.toFloat() to (cw / targetRatio)
         }
         AspectMode.ORIGINAL -> {
-            val base = if (targetRatio > containerRatio) cw.toFloat() to (cw / targetRatio)
+            val fit = if (targetRatio > containerRatio) cw.toFloat() to (cw / targetRatio)
             else (ch * targetRatio) to ch.toFloat()
-            (base.first * 0.92f) to (base.second * 0.92f)
+            (fit.first * 0.92f) to (fit.second * 0.92f)
         }
         else -> {
             if (targetRatio > containerRatio) cw.toFloat() to (cw / targetRatio)
             else (ch * targetRatio) to ch.toFloat()
         }
     }
-    return wF.roundToInt().coerceAtLeast(1) to hF.roundToInt().coerceAtLeast(1)
+    return (baseW * scale).roundToInt().coerceAtLeast(1) to (baseH * scale).roundToInt().coerceAtLeast(1)
+}
+
+internal fun computeExternalSubtitleFontPx(fontSizeSp: Float, containerHeightPx: Int): Float {
+    val safeH = containerHeightPx.coerceAtLeast(360)
+    // Normalize relative to 390dp phone landscape reference height so external 720p/1080p/4K monitors
+    // render consistent readable sizes across the full 8sp..72sp range regardless of ROM scaledDensity.
+    return (fontSizeSp.coerceIn(8f, 72f) * (safeH / 390f))
+        .coerceIn(14f, safeH * 0.24f)
+}
+
+internal fun computeExternalSubtitleBottomMarginPx(
+    bottomPaddingDp: Float,
+    containerHeightPx: Int,
+    subtitleHeightPx: Int
+): Int {
+    val maxBottom = (containerHeightPx - subtitleHeightPx).coerceAtLeast(0)
+    val posFrac = (bottomPaddingDp / 200f).coerceIn(0f, 1f)
+    return (maxBottom * posFrac).roundToInt().coerceIn(0, maxBottom)
 }
 
 /**
@@ -217,7 +243,9 @@ class LumoExternalVideoPresentation(
             containerH = initialH,
             videoW = latestPlaybackState.videoWidth,
             videoH = latestPlaybackState.videoHeight,
-            aspectMode = latestPlaybackState.aspectMode
+            aspectMode = latestPlaybackState.aspectMode,
+            videoScale = latestPlaybackState.videoScale,
+            isMpvEngine = latestPlaybackState.engine == ActiveEngineType.MPV
         )
         root.addView(
             vContainer,
@@ -300,7 +328,9 @@ class LumoExternalVideoPresentation(
             containerH = ch,
             videoW = latestPlaybackState.videoWidth,
             videoH = latestPlaybackState.videoHeight,
-            aspectMode = latestPlaybackState.aspectMode
+            aspectMode = latestPlaybackState.aspectMode,
+            videoScale = latestPlaybackState.videoScale,
+            isMpvEngine = latestPlaybackState.engine == ActiveEngineType.MPV
         )
         val lp = vContainer.layoutParams as? FrameLayout.LayoutParams
         if (lp == null || lp.width != targetW || lp.height != targetH) {
@@ -356,8 +386,15 @@ class LumoExternalVideoPresentation(
 
         val style = latestSubtitleStyle
         val visual = SubtitleVisualStyle.fromString(style.visualStyle)
+        val rootW = rootLayout?.width?.takeIf { it > 0 }
+            ?: display.mode?.physicalWidth?.takeIf { it > 0 }
+            ?: 1920
+        val rootH = rootLayout?.height?.takeIf { it > 0 }
+            ?: display.mode?.physicalHeight?.takeIf { it > 0 }
+            ?: 1080
         tv.text = st.activeSubtitleText
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, style.fontSizeSp.coerceIn(12f, 42f))
+        val fontPx = computeExternalSubtitleFontPx(style.fontSizeSp, rootH)
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontPx)
         val typefaceStyle = when {
             style.boldText && style.italicText -> Typeface.BOLD_ITALIC
             style.boldText -> Typeface.BOLD
@@ -411,12 +448,17 @@ class LumoExternalVideoPresentation(
         }
         tv.background = bgDrawable
 
-        val rootH = rootLayout?.height?.takeIf { it > 0 }
-            ?: display.mode?.physicalHeight?.takeIf { it > 0 }
-            ?: 1080
-        val posFrac = (style.bottomPaddingDp / 200f).coerceIn(0f, 1f)
-        val bottomMarginPx = (rootH * 0.03f + rootH * 0.78f * posFrac).roundToInt()
-            .coerceIn(dpToPx(12f), (rootH - dpToPx(64f)).coerceAtLeast(dpToPx(12f)))
+        val maxSubWidth = (rootW - dpToPx(32f)).coerceAtLeast(120)
+        tv.measure(
+            View.MeasureSpec.makeMeasureSpec(maxSubWidth, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(rootH, View.MeasureSpec.AT_MOST)
+        )
+        val subH = tv.measuredHeight.coerceAtLeast(dpToPx(24f))
+        val bottomMarginPx = computeExternalSubtitleBottomMarginPx(
+            bottomPaddingDp = style.bottomPaddingDp,
+            containerHeightPx = rootH,
+            subtitleHeightPx = subH
+        )
         val lp = tv.layoutParams as? FrameLayout.LayoutParams
         if (lp != null && lp.bottomMargin != bottomMarginPx) {
             lp.bottomMargin = bottomMarginPx
@@ -521,14 +563,22 @@ class ExternalDisplayController(
         updateStateAndNotify {
             it.copy(
                 activeDisplayId = null,
-                outputMode = ExternalOutputMode.MIRROR_PHONE
+                outputMode = ExternalOutputMode.MIRROR_PHONE,
+                isPhoneScreenOff = false
             )
         }
         onBannerMessage("已切换回手机屏幕 / 系统镜像输出")
     }
 
     fun setPhoneScreenOff(enabled: Boolean) {
-        val canTurnOff = enabled && _state.value.connectedDisplays.isNotEmpty()
+        if (enabled && !_state.value.isPresentationActive) {
+            // Guard against turning both phone & external screen black while in Mirror mode
+            val candidate = _state.value.connectedDisplays.firstOrNull()
+            if (candidate != null) {
+                selectExternalDisplay(candidate.displayId)
+            }
+        }
+        val canTurnOff = enabled && _state.value.isPresentationActive
         if (_state.value.isPhoneScreenOff == canTurnOff) return
         updateStateAndNotify {
             it.copy(isPhoneScreenOff = canTurnOff)

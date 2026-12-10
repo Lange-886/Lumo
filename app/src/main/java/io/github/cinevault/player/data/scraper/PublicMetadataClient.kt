@@ -3,8 +3,11 @@ package io.github.cinevault.player.data.scraper
 import io.github.cinevault.player.data.model.CastMember
 import io.github.cinevault.player.data.model.MediaType
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -121,6 +124,8 @@ class PublicMetadataClient(
         coerceInputValues = true
         encodeDefaults = true
     }
+    private val doubanCache = ConcurrentHashMap<String, List<TmdbMetadata>>()
+    private val bgmCache = ConcurrentHashMap<String, List<BgmMatchedCandidate>>()
 
     suspend fun searchAndMatch(
         rawTitle: String,
@@ -133,50 +138,84 @@ class PublicMetadataClient(
         }
 
         val strippedQuery = stripEditionAndSeasonSuffix(cleaned)
-        val queries = listOf(cleaned, strippedQuery).map { it.trim() }.filter { it.length >= 2 }.distinct()
+        val queries = listOf(strippedQuery, cleaned).map { it.trim() }.filter { it.length >= 2 }.distinct()
+        val primaryQuery = queries.first()
 
-        var bgmBest: TmdbMetadata? = null
-        for (q in queries) {
-            val bgmHits = searchBangumiWithAliases(q, limit = 6)
-            val found = bgmHits.firstOrNull { cand ->
-                isConfidentMatch(
-                    query = strippedQuery,
-                    queryYear = year,
-                    isSeries = isSeries,
-                    candTitle = cand.meta.title,
-                    candOriginalTitle = cand.meta.originalTitle,
-                    candYear = cand.meta.year,
-                    extraAliases = cand.aliases
-                )
-            }?.meta
-            if (found != null) {
-                bgmBest = found
-                break
+        // Fire Bangumi + Douban IN PARALLEL on the primary query (cuts per-title latency by ~2x!)
+        val (primaryBgmHits, primaryDoubanHits) = coroutineScope {
+            val bgmDeferred = async { searchBangumiWithAliasesCached(primaryQuery, limit = 6) }
+            val doubanDeferred = async { searchDoubanSuggestCached(primaryQuery) }
+            bgmDeferred.await() to doubanDeferred.await()
+        }
+
+        var bgmBest: TmdbMetadata? = primaryBgmHits.firstOrNull { cand ->
+            isConfidentMatch(
+                query = strippedQuery,
+                queryYear = year,
+                isSeries = isSeries,
+                candTitle = cand.meta.title,
+                candOriginalTitle = cand.meta.originalTitle,
+                candYear = cand.meta.year,
+                extraAliases = cand.aliases
+            )
+        }?.meta
+
+        var doubanBest: TmdbMetadata? = primaryDoubanHits.firstOrNull { cand ->
+            isConfidentMatch(
+                query = primaryQuery,
+                queryYear = bgmBest?.year ?: year,
+                isSeries = isSeries,
+                candTitle = cand.title,
+                candOriginalTitle = cand.originalTitle,
+                candYear = cand.year
+            )
+        }
+
+        // Only query secondary variants if primary parallel round missed
+        if (bgmBest == null && queries.size > 1) {
+            for (q in queries.drop(1)) {
+                val hits = searchBangumiWithAliasesCached(q, limit = 6)
+                val found = hits.firstOrNull { cand ->
+                    isConfidentMatch(
+                        query = strippedQuery,
+                        queryYear = year,
+                        isSeries = isSeries,
+                        candTitle = cand.meta.title,
+                        candOriginalTitle = cand.meta.originalTitle,
+                        candYear = cand.meta.year,
+                        extraAliases = cand.aliases
+                    )
+                }?.meta
+                if (found != null) {
+                    bgmBest = found
+                    break
+                }
             }
         }
 
-        // Query Douban domestic Tengine CDN using either the Bangumi-resolved Chinese title or original query
-        val doubanQueries = buildList {
-            bgmBest?.title?.let { add(stripSeasonFromDisplayTitle(it)) }
-            addAll(queries)
-        }.map { it.trim() }.filter { it.length >= 2 }.distinct()
+        // If Douban missed on primary query, try Bangumi-resolved Chinese title or secondary query
+        if (doubanBest == null) {
+            val fallbackDoubanQueries = buildList {
+                bgmBest?.title?.let { add(stripSeasonFromDisplayTitle(it)) }
+                addAll(queries.drop(1))
+            }.map { it.trim() }.filter { it.length >= 2 && it != primaryQuery }.distinct()
 
-        var doubanBest: TmdbMetadata? = null
-        for (dq in doubanQueries) {
-            val hits = searchDoubanSuggest(dq)
-            val found = hits.firstOrNull { cand ->
-                isConfidentMatch(
-                    query = dq,
-                    queryYear = bgmBest?.year ?: year,
-                    isSeries = isSeries,
-                    candTitle = cand.title,
-                    candOriginalTitle = cand.originalTitle,
-                    candYear = cand.year
-                )
-            }
-            if (found != null) {
-                doubanBest = found
-                break
+            for (dq in fallbackDoubanQueries) {
+                val hits = searchDoubanSuggestCached(dq)
+                val found = hits.firstOrNull { cand ->
+                    isConfidentMatch(
+                        query = dq,
+                        queryYear = bgmBest?.year ?: year,
+                        isSeries = isSeries,
+                        candTitle = cand.title,
+                        candOriginalTitle = cand.originalTitle,
+                        candYear = cand.year
+                    )
+                }
+                if (found != null) {
+                    doubanBest = found
+                    break
+                }
             }
         }
 
@@ -221,11 +260,33 @@ class PublicMetadataClient(
         null
     }
 
+    private fun searchDoubanSuggestCached(keyword: String): List<TmdbMetadata> {
+        val key = keyword.trim().lowercase()
+        doubanCache[key]?.let { return it }
+        val res = searchDoubanSuggest(keyword)
+        if (doubanCache.size > 512) doubanCache.clear()
+        doubanCache[key] = res
+        return res
+    }
+
+    private fun searchBangumiWithAliasesCached(keyword: String, limit: Int): List<BgmMatchedCandidate> {
+        val key = "${keyword.trim().lowercase()}|$limit"
+        bgmCache[key]?.let { return it }
+        val res = searchBangumiWithAliases(keyword, limit)
+        if (bgmCache.size > 512) bgmCache.clear()
+        bgmCache[key] = res
+        return res
+    }
+
     suspend fun searchCandidates(query: String): List<TmdbCandidate> = withContext(Dispatchers.IO) {
         val q = query.trim()
         if (q.isEmpty()) return@withContext emptyList()
-        val douban = searchDoubanSuggest(q)
-        val bgm = searchBangumiWithAliases(q, limit = 8).map { cand ->
+        val (douban, rawBgm) = coroutineScope {
+            val d = async { searchDoubanSuggestCached(q) }
+            val b = async { searchBangumiWithAliasesCached(q, limit = 8) }
+            d.await() to b.await()
+        }
+        val bgm = rawBgm.map { cand ->
             val m = cand.meta
             // Upgrade Bangumi candidate poster to domestic Douban CDN if same title matches in Douban results
             val matchingDoubanPoster = douban.firstOrNull { d ->
@@ -251,8 +312,12 @@ class PublicMetadataClient(
 
     suspend fun fetchCandidateBySyntheticId(syntheticId: Int, queryHint: String, mediaType: MediaType): TmdbMetadata? =
         withContext(Dispatchers.IO) {
-            val douban = searchDoubanSuggest(queryHint)
-            val bgm = searchBangumiWithAliases(queryHint, limit = 8).map { cand ->
+            val (douban, rawBgm) = coroutineScope {
+                val d = async { searchDoubanSuggestCached(queryHint) }
+                val b = async { searchBangumiWithAliasesCached(queryHint, limit = 8) }
+                d.await() to b.await()
+            }
+            val bgm = rawBgm.map { cand ->
                 val m = cand.meta
                 val matchingDoubanPoster = douban.firstOrNull { d ->
                     normalizeForCompare(d.title) == normalizeForCompare(m.title)
@@ -262,7 +327,7 @@ class PublicMetadataClient(
             val hit = (bgm + douban).firstOrNull { it.tmdbId == syntheticId } ?: return@withContext null
             // If chosen from Bangumi and didn't have Douban poster yet, do a quick Douban lookup by hit.title for domestic CDN speed
             val upgradedPoster = if (hit.posterUrl?.contains("lain.bgm.tv") == true) {
-                searchDoubanSuggest(stripSeasonFromDisplayTitle(hit.title)).firstOrNull { d ->
+                searchDoubanSuggestCached(stripSeasonFromDisplayTitle(hit.title)).firstOrNull { d ->
                     isConfidentMatch(hit.title, hit.year, mediaType == MediaType.SERIES, d.title, d.originalTitle, d.year)
                 }?.posterUrl ?: hit.posterUrl
             } else {

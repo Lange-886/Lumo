@@ -25,13 +25,13 @@
 
 ---
 
-## 스크린샷 (v2.5.3 실제 기기 캡처)
+## 스크린샷 (v2.5.16 실제 기기 캡처)
 
-| 다크 테마 · 4분류 포스터 월 | 라이트 테마 · 4분류 포스터 월 | 몰입형 상세 페이지 · 다중 화질 | 미디어 소스 · 클라우드 / USB / NAS |
+| 다크 테마 · 풀블리드 앰비언트 캐러셀 | 라이트 테마 · 다이내믹 파스텔 글로우 | 몰입형 상세 페이지 · 다중 화질 | 미디어 소스 · 클라우드 / USB / NAS |
 | :---: | :---: | :---: | :---: |
 | <img src="../../docs/screenshots/phone-home-dark.png" width="200" alt="Lumo 다크 홈" /> | <img src="../../docs/screenshots/phone-home-light.png" width="200" alt="Lumo 라이트 홈" /> | <img src="../../docs/screenshots/phone-detail-dark.png" width="200" alt="Lumo 상세 페이지" /> | <img src="../../docs/screenshots/phone-sources-light.png" width="200" alt="Lumo 소스 관리" /> |
 
-| 태블릿 가로 · 다크 2단 라이브러리 | 태블릿 가로 · 라이트 설정 및 실시간 미리보기 |
+| 태블릿 가로 · 다크 가로형 포스터 쉘프 | 태블릿 가로 · 라이트 설정 및 실시간 미리보기 |
 | :---: | :---: |
 | <img src="../../docs/screenshots/tablet-home-dark.png" width="420" alt="Lumo 태블릿 라이브러리" /> | <img src="../../docs/screenshots/tablet-settings-light.png" width="420" alt="Lumo 태블릿 설정" /> |
 
@@ -43,10 +43,10 @@
 
 ## 주요 기능
 
-- **Media3 + libmpv 듀얼 엔진 실시간 전환**: 하드웨어 디코딩, HDR / Dolby Vision 패스스루, PiP, `libass` 기반 ASS/SSA 스타일 자막 및 MKV 내장 폰트 렌더링, Jellyfin FFmpeg 오디오 디코더(AC3 / EAC3 / DTS / TrueHD / FLAC), `libmpv` GPU 색상 보정 및 HDR 톤 매핑 지원.
-- **외부 디스플레이 / AR 글래스 독립 출력 (USB-C DP / HDMI)**: Android `Presentation`을 통해 외부 화면에 자막 포함 네이티브 해상도로 출력하며, 스마트폰은 OLED 절전 터치 리모컨으로 사용할 수 있습니다.
-- **4분류 스마트 라이브러리 (영화 · 드라마 · 애니메이션 · 기타)**: 동일 영화의 다중 화질 버전 자동 병합, 실시간 비디오/오디오/자막 트랙 상세 정보 조회, 로컬 `.nfo` 우선 및 개인 TMDB API 키(BYOK) 메타데이터 스크래핑 지원.
-- **개방형 프로토콜 & 서버리스 동기화**: 로컬 SAF / USB OTG, SMB 2/3, WebDAV, Emby / Jellyfin, `.strm`, 로컬 JSON 백업/복원 및 WebDAV 양방향 시청 기록 동기화.
+- **Media3 + libmpv 듀얼 엔진 실시간 전환**: 하드웨어 디코딩, HDR / Dolby Vision 패스스루, PiP, `libass` 기반 ASS/SSA 스타일 자막 및 MKV 내장 폰트 렌더링, Jellyfin FFmpeg 오디오 디코더(AC3 / EAC3 / DTS / TrueHD / FLAC), 네트워크 스트리밍 전용 버퍼 진행률 바, `libmpv` GPU 색상 보정 및 HDR 톤 매핑 지원.
+- **외부 디스플레이 / AR 글래스 독립 프로필 출력 (USB-C DP / HDMI)**: Android `Presentation` 네이티브 출력 및 OLED 절전 리모컨을 지원하며, 스마트폰/미러링과 외부 출력별로 **50%–150% 화면 배율, 7가지 화면비, 8–72 sp 자막 크기, 0%–100% 수직 위치**를 각각 저장합니다.
+- **앰비언트 홈 & 10배 병렬 영구 포스터 보관함**: 포스터 대표색 추출 기반 풀블리드 캐러셀, 스프링 드래그 정렬 가능한 가로형 카테고리 쉘프, 10중 병렬 스크래핑, **영구 포스터 볼트**(소스 제거 후에도 재사용), 커스텀 TMDB 프록시 & 16:9 에피소드 스틸, **원본 파일 수정 없는 표시 이름 변경 및 시즌/회차 정밀 매칭** 지원.
+- **개방형 프로토콜 & 고속 클라우드 동기화**: 로컬 SAF / USB OTG, SMB 2/3, WebDAV, Emby / Jellyfin, `.strm`, 개인 클라우드 다중 폴더 마운트 및 청크 프리페치 로컬 프록시 가속, 로컬 JSON 백업/복원 및 WebDAV 양방향 시청 기록 동기화.
 - **암호화 검증 인앱 자동 업데이트 & Obtainium 지원**: 설치 전 **SHA-256 및 공식 서명 인증서 이중 검증**을 수행하며, 덮어쓰기 업데이트 시 모든 라이브러리·권한·시청 기록을 100% 보존합니다.
 
 ---

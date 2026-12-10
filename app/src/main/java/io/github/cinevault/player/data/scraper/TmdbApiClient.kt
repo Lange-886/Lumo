@@ -3,7 +3,11 @@ package io.github.cinevault.player.data.scraper
 import io.github.cinevault.player.data.model.AppSettings
 import io.github.cinevault.player.data.model.CastMember
 import io.github.cinevault.player.data.model.MediaType
+import java.io.IOException
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -34,6 +38,13 @@ private data class TmdbSearchResultDto(
 )
 
 @Serializable
+private data class TmdbSeasonSummaryDto(
+    @SerialName("season_number") val seasonNumber: Int = 0,
+    val name: String? = null,
+    @SerialName("episode_count") val episodeCount: Int = 0
+)
+
+@Serializable
 private data class TmdbDetailDto(
     val id: Int = 0,
     val title: String? = null,
@@ -48,6 +59,8 @@ private data class TmdbDetailDto(
     @SerialName("backdrop_path") val backdropPath: String? = null,
     val runtime: Int? = null,
     @SerialName("episode_run_time") val episodeRunTime: List<Int> = emptyList(),
+    @SerialName("number_of_seasons") val numberOfSeasons: Int? = null,
+    val seasons: List<TmdbSeasonSummaryDto> = emptyList(),
     val genres: List<TmdbGenreDto> = emptyList(),
     val credits: TmdbCreditsDto? = null
 )
@@ -108,6 +121,12 @@ data class TmdbMetadata(
     val totalEpisodes: Int? = null
 )
 
+data class TmdbSeasonSummary(
+    val seasonNumber: Int,
+    val name: String,
+    val episodeCount: Int
+)
+
 data class TmdbEpisodeInfo(
     val episodeNumber: Int,
     val title: String?,
@@ -128,16 +147,45 @@ class TmdbApiClient(
         coerceInputValues = true
     }
 
+    // Circuit breaker per baseUrl so an unreachable official TMDB host fails over to fast
+    // domestic metadata in seconds instead of timing out 80x in a row during batch scans.
+    private val consecutiveNetErrorsByHost = ConcurrentHashMap<String, AtomicInteger>()
+    private val circuitOpenUntilByHost = ConcurrentHashMap<String, AtomicLong>()
+    private val searchCache = ConcurrentHashMap<String, TmdbMetadata>()
+
+    private fun baseKey(settings: AppSettings): String =
+        settings.tmdbApiBaseUrl.trim().trimEnd('/').ifBlank { DEFAULT_API_BASE_URL }
+
+    private fun isCircuitOpen(settings: AppSettings): Boolean {
+        val until = circuitOpenUntilByHost[baseKey(settings)]?.get() ?: 0L
+        return until > System.currentTimeMillis()
+    }
+
+    private fun recordNetworkSuccess(settings: AppSettings) {
+        val key = baseKey(settings)
+        consecutiveNetErrorsByHost[key]?.set(0)
+        circuitOpenUntilByHost[key]?.set(0L)
+    }
+
+    private fun recordNetworkFailure(settings: AppSettings) {
+        val key = baseKey(settings)
+        val count = consecutiveNetErrorsByHost.computeIfAbsent(key) { AtomicInteger(0) }.incrementAndGet()
+        if (count >= 2) {
+            circuitOpenUntilByHost.computeIfAbsent(key) { AtomicLong(0L) }
+                .set(System.currentTimeMillis() + 60_000L)
+        }
+    }
+
     private fun buildRequest(path: String, queryParams: Map<String, String>, settings: AppSettings): Request? {
+        if (!settings.hasTmdbAccess) return null
         val key = settings.tmdbApiKey.trim()
-        if (key.isEmpty()) return null
-        val base = settings.tmdbApiBaseUrl.trim().trimEnd('/').ifBlank { "https://api.themoviedb.org/3" }
+        val base = settings.tmdbApiBaseUrl.trim().trimEnd('/').ifBlank { DEFAULT_API_BASE_URL }
         val isBearer = key.startsWith("eyJ") && key.length > 60
 
         val allParams = LinkedHashMap<String, String>()
         allParams["language"] = settings.metadataLanguage.ifBlank { "zh-CN" }
         allParams.putAll(queryParams)
-        if (!isBearer) {
+        if (key.isNotEmpty() && !isBearer) {
             allParams["api_key"] = key
         }
 
@@ -152,6 +200,43 @@ class TmdbApiClient(
             }
             .get()
             .build()
+    }
+
+    suspend fun testConnection(settings: AppSettings): Result<String> = withContext(Dispatchers.IO) {
+        if (!settings.hasTmdbAccess) {
+            return@withContext Result.failure(
+                IllegalStateException("请先填写个人 TMDB API Key，或填写已内置密钥的自定义中转地址")
+            )
+        }
+        val req = buildRequest("/configuration", emptyMap(), settings)
+            ?: return@withContext Result.failure(IllegalStateException("TMDB 地址格式无效"))
+        val startMs = System.currentTimeMillis()
+        runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                when {
+                    resp.isSuccessful -> {
+                        recordNetworkSuccess(settings)
+                        val modeLabel = if (settings.hasCustomTmdbMirror) "自定义中转" else "TMDB 官方"
+                        "$modeLabel 连接成功 (${elapsed} ms) · 单集剧照与集名已就绪"
+                    }
+                    resp.code == 401 -> error("鉴权失败 (HTTP 401)：请检查 API Key / Token，或确认中转服务端已注入密钥")
+                    resp.code == 404 -> error("路径异常 (HTTP 404)：API 中转地址需以 /3 结尾（如 https://你的域名/3）")
+                    else -> error("请求失败 (HTTP ${resp.code})")
+                }
+            }
+        }.recoverCatching { err ->
+            val msg = err.message.orEmpty()
+            if (msg.contains("鉴权失败") || msg.contains("路径异常") || msg.contains("请求失败")) {
+                throw err
+            }
+            val hint = if (settings.hasCustomTmdbMirror) {
+                "无法连接自定义中转地址：${msg.ifBlank { err.javaClass.simpleName }}"
+            } else {
+                "直连官方 TMDB 超时或被重置（中国大陆网络常受限），建议填写自定义反代中转地址"
+            }
+            throw IllegalStateException(hint, err)
+        }
     }
 
     private fun imageUrl(path: String?, size: String, settings: AppSettings): String? {
@@ -195,7 +280,10 @@ class TmdbApiClient(
         isSeries: Boolean,
         settings: AppSettings
     ): TmdbMetadata? = withContext(Dispatchers.IO) {
-        if (settings.tmdbApiKey.isBlank() || query.isBlank()) return@withContext null
+        if (!settings.hasTmdbAccess || query.isBlank() || isCircuitOpen(settings)) return@withContext null
+        val cacheKey = "${baseKey(settings)}|$isSeries|${query.trim().lowercase()}|$year"
+        searchCache[cacheKey]?.let { return@withContext it }
+
         val endpoint = if (isSeries) "/search/tv" else "/search/movie"
         val params = buildMap {
             put("query", query)
@@ -204,15 +292,26 @@ class TmdbApiClient(
             }
         }
         val req = buildRequest(endpoint, params, settings) ?: return@withContext null
-        val firstId = runCatching {
+        val firstId = try {
             httpClient.newCall(req).execute().use { resp ->
+                recordNetworkSuccess(settings)
                 if (!resp.isSuccessful) return@use null
                 json.decodeFromString<TmdbSearchPageDto>(resp.body?.string().orEmpty())
                     .results.firstOrNull()?.id
             }
-        }.getOrNull() ?: return@withContext null
+        } catch (_: IOException) {
+            recordNetworkFailure(settings)
+            return@withContext null
+        } catch (_: Throwable) {
+            return@withContext null
+        } ?: return@withContext null
 
-        fetchDetails(firstId, if (isSeries) MediaType.SERIES else MediaType.MOVIE, settings)
+        val details = fetchDetails(firstId, if (isSeries) MediaType.SERIES else MediaType.MOVIE, settings)
+        if (details != null) {
+            if (searchCache.size > 512) searchCache.clear()
+            searchCache[cacheKey] = details
+        }
+        details
     }
 
     suspend fun fetchDetails(
@@ -220,7 +319,7 @@ class TmdbApiClient(
         mediaType: MediaType,
         settings: AppSettings
     ): TmdbMetadata? = withContext(Dispatchers.IO) {
-        if (settings.tmdbApiKey.isBlank()) return@withContext null
+        if (!settings.hasTmdbAccess) return@withContext null
         val pathsToTry = when (mediaType) {
             MediaType.SERIES -> listOf("/tv/$tmdbId")
             MediaType.ANIME -> listOf("/tv/$tmdbId", "/movie/$tmdbId")
@@ -264,12 +363,41 @@ class TmdbApiClient(
         null
     }
 
+    suspend fun fetchTvSeasons(
+        tvTmdbId: Int,
+        settings: AppSettings
+    ): List<TmdbSeasonSummary> = withContext(Dispatchers.IO) {
+        if (!settings.hasTmdbAccess || tvTmdbId <= 0 || isCircuitOpen(settings)) return@withContext emptyList()
+        val req = buildRequest("/tv/$tvTmdbId", emptyMap(), settings) ?: return@withContext emptyList()
+        runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                recordNetworkSuccess(settings)
+                if (!resp.isSuccessful) return@use emptyList()
+                val dto = json.decodeFromString<TmdbDetailDto>(resp.body?.string().orEmpty())
+                val parsed = dto.seasons.map { s ->
+                    TmdbSeasonSummary(
+                        seasonNumber = s.seasonNumber,
+                        name = s.name?.takeIf { it.isNotBlank() }
+                            ?: if (s.seasonNumber == 0) "特典 / SP" else "第 ${s.seasonNumber} 季",
+                        episodeCount = s.episodeCount
+                    )
+                }.sortedWith(compareBy<TmdbSeasonSummary> { it.seasonNumber == 0 }.thenBy { it.seasonNumber })
+                if (parsed.isNotEmpty()) {
+                    parsed
+                } else {
+                    val total = (dto.numberOfSeasons ?: 1).coerceIn(1, 30)
+                    (1..total).map { n -> TmdbSeasonSummary(n, "第 $n 季", 0) }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
     suspend fun fetchSeasonEpisodes(
         tvTmdbId: Int,
         seasonNumber: Int,
         settings: AppSettings
     ): Map<Int, TmdbEpisodeInfo> = withContext(Dispatchers.IO) {
-        if (settings.tmdbApiKey.isBlank()) return@withContext emptyMap()
+        if (!settings.hasTmdbAccess) return@withContext emptyMap()
         val req = buildRequest("/tv/$tvTmdbId/season/$seasonNumber", emptyMap(), settings)
             ?: return@withContext emptyMap()
         runCatching {
@@ -286,5 +414,10 @@ class TmdbApiClient(
                 }
             }
         }.getOrDefault(emptyMap())
+    }
+
+    companion object {
+        const val DEFAULT_API_BASE_URL = "https://api.themoviedb.org/3"
+        const val DEFAULT_IMAGE_BASE_URL = "https://image.tmdb.org/t/p"
     }
 }

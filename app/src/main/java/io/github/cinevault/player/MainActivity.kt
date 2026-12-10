@@ -209,6 +209,8 @@ class MainActivity : ComponentActivity() {
                             container.scannerAndScraper.launchScanSource(pendingLocal)
                         }
                     }
+                    // Silently archive any existing remote posters into the permanent title-keyed PosterVault
+                    runCatching { container.posterVault.archiveExistingLibraryItems(container.database) }
                 }
             }
         }

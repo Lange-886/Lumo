@@ -26,17 +26,17 @@
 
 ---
 
-## Screenshots (v2.5.3 Real Device Captures)
+## Screenshots (v2.5.16 Real Device Captures)
 
-### Phone — Dark & Light Poster Wall, Immersive Detail & Sources
+### Phone — Immersive Ambient Carousel, Detail & Restructured Sources
 
-| Dark Theme · 4-Category Poster Wall | Light Theme · 4-Category Poster Wall | Immersive Full-Bleed Detail & Multi-Version | Sources · Cloud, USB OTG & NAS |
+| Dark Theme · Ambient Glow Carousel | Light Theme · Dynamic Pastel Glow | Immersive Full-Bleed Detail & Multi-Version | Sources · Cloud, USB OTG & NAS |
 | :---: | :---: | :---: | :---: |
 | <img src="docs/screenshots/phone-home-dark.png" width="200" alt="Lumo Phone Dark Home" /> | <img src="docs/screenshots/phone-home-light.png" width="200" alt="Lumo Phone Light Home" /> | <img src="docs/screenshots/phone-detail-dark.png" width="200" alt="Lumo Immersive Detail" /> | <img src="docs/screenshots/phone-sources-light.png" width="200" alt="Lumo Sources" /> |
 
 ### Tablet Large Screen & Landscape Cinema Player
 
-| Tablet Landscape · Dark Dual-Pane Library | Tablet Landscape · Light Settings & Live Preview |
+| Tablet Landscape · Dark Horizontal Shelves | Tablet Landscape · Light Settings & Live Preview |
 | :---: | :---: |
 | <img src="docs/screenshots/tablet-home-dark.png" width="420" alt="Lumo Tablet Dark Library" /> | <img src="docs/screenshots/tablet-settings-light.png" width="420" alt="Lumo Tablet Light Settings" /> |
 
@@ -53,20 +53,23 @@
   - **Media3 (ExoPlayer 1.8.0)**: Hardware-first `MediaCodec` decoding, low power usage, HDR / Dolby Vision passthrough, Picture-in-Picture (PiP), integrated `ass-media` (`libass` ASS/SSA styled subtitles + MKV embedded fonts), and Jellyfin FFmpeg software audio decoding (AC3 / EAC3 / DTS / TrueHD / FLAC / ALAC / Opus).
   - **libmpv (`dev.jdtech.mpv:libmpv`)**: Maximum format compatibility, native `libass` rendering, real-time GPU color controls (brightness/contrast/saturation/gamma), HDR-to-SDR tone-mapping (`bt.2390`), millisecond A/V & subtitle sync offset, and subtitle charset switching (UTF-8 / GB18030 / Big5 / Shift-JIS).
   - **Smart Auto-Routing**: Automatically selects the optimal engine and seamlessly falls back to `libmpv` on unsupported containers or codecs.
-- **External Display / AR Glasses Pure Output (USB-C DP & HDMI)**: Dedicated Android `Presentation` output at native external resolution with synchronized subtitles, turning your phone into an OLED black-screen power-saving touch remote.
-- **Complete Cinema Gestures & Customization**: Brightness/volume swipe, precision seek, double-tap seek, hold-to-speed, anti-HDR max-brightness lock toggle, quick screen lock, skip intro/outro, 6 subtitle presets + 2D color palette + vertical positioning into black bars, plus `ACTION_VIEW` external player support.
+- **Dual-Profile External Display / AR Glasses Output (USB-C DP & HDMI)**: Dedicated Android `Presentation` output at native external resolution with synchronized subtitles and OLED black-screen touch remote, plus **independent saved presets for Phone/Mirror vs. External Display** (aspect ratio, **50%–150% continuous video scale**, **8–72 sp** subtitle size, and **0%–100%** full-height positioning into black bars).
+- **Complete Cinema Gestures & Network Buffer Bar**: Brightness/volume swipe, precision seek, double-tap seek, hold-to-speed, anti-HDR max-brightness lock toggle, quick screen lock, skip intro/outro, dedicated white network buffer progress bar for streaming sources, 6 subtitle presets + 2D color palette, and `ACTION_VIEW` external player support.
 
-### Media Library & Open Protocols
-- **4-Category Smart Library (`Movies · TV Shows · Anime · Other`)**: Automatic classification, multi-version movie merging (switch 4K HDR / 1080p versions directly in Detail), and real-time container/video/audio/subtitle track inspector.
+### Immersive Home, 10× Concurrent Library & Open Protocols
+- **Ambient Glow Carousel & Drag-and-Drop Shelves**: Full-bleed poster hero carousel with real-time dominant-color ambient glow and adaptive status-bar contrast, customizable horizontal shelves (`Continue Watching · Movies · TV Shows · Anime · Watched · Unwatched · Other`) with physics-spring drag reordering, multi-version movie merging, and real-time track specs inspector.
+- **10× Concurrent Scanning, Permanent Poster Vault & Precision Matching**:
+  - Parallel BFS directory traversal, 10-way concurrent scraping, and automatic TMDB fallback circuit-breaker.
+  - **Permanent Poster Vault (`PosterVaultManager`)**: Posters and metadata persist independently of source deletion or USB unplugging with instant zero-network reuse and built-in vault management.
+  - **Non-Destructive Rename & Season/Episode Matching**: Fix mismatched titles, years, categories, or bind exact TMDB seasons & 16:9 episode stills directly in the library **without ever renaming original cloud or local files**.
 - **Local & USB OTG (SAF)**: Fast single-cursor `DocumentsContract` batch scanning without `MANAGE_EXTERNAL_STORAGE`, automatically filtering macOS `._*` AppleDouble files and grouping BDRip extras into Season 0.
-- **NAS, Private Servers & Personal Cloud Storage**:
+- **NAS, Private Servers & High-Speed Personal Cloud Storage**:
   - **SMB 2/3** (`smbj` + built-in `127.0.0.1` HTTP Range prefetch proxy)
   - **WebDAV** (presets for Synology, fnOS, OpenList, CloudDrive2, 123Pan, PikPak, Jianguoyun, 302 redirect & self-signed HTTPS support)
-  - **User-Authorized Cloud Drives** (personal account login with folder picker & built-in rate limiting)
+  - **User-Authorized Cloud Drives** (Quark, Baidu Netdisk, Aliyun Drive, 115, 123, PikPak — multi-folder mounting without re-login, QR zoom login toolbar, PC desktop UA for large 4K files, and **2 MB chunked 3-way prefetch local proxy for 35–70× streaming acceleration**)
   - **Emby / Jellyfin** (full library sync + two-way watch progress write-back)
   - **`.strm` virtual streams** & batch regex renaming
-- **4-Tier Metadata & Poster Engine**: Local `.nfo` & local posters → `{tmdb-xxx}` filename tags → zero-config public posters & local video frame extraction → user-provided TMDB API key (BYOK).
-- **Serverless Backup & Sync**: Local JSON backup/restore (settings, watch history, favorites, sources) plus bidirectional WebDAV progress sync.
+- **4-Tier Metadata Engine & Serverless Sync**: Local `.nfo` / posters → `{tmdb-xxx}` tags → zero-config public posters & smart black-frame-free video frame extraction → personal TMDB Key / custom reverse-proxy with official 16:9 episode stills; local JSON backup/restore plus bidirectional WebDAV progress sync.
 
 ### Zero-Cost Distribution & Cryptographically Verified Updates
 - **In-App Auto-Updater**: Multi-tier CDN lookup (`jsDelivr` → `GitHub Pages` → `GitHub API`), automatic mirror fallback for Mainland China, and mandatory local **SHA-256 + Release Signing Certificate verification** before calling the Android installer.

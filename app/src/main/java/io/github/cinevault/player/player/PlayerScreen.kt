@@ -115,11 +115,12 @@ import kotlinx.coroutines.delay
 private enum class PlayerMenuPage(val title: String) {
     NONE(""),
     MAIN("播放选项"),
+    DISPLAY_AND_SUBTITLE("画面与字幕设置"),
     SPEED("播放速度"),
-    SUBTITLE("字幕"),
+    SUBTITLE("字幕轨"),
     SUBTITLE_STYLE("字幕样式与位置"),
     AUDIO("音轨"),
-    ASPECT("画面比例"),
+    ASPECT("画面比例与大小"),
     EPISODES("选集"),
     VIDEO_OUTPUT("视频输出"),
     ENGINE_TOOLS("内核与更多"),
@@ -155,14 +156,17 @@ fun PlayerScreen(
     onSeekTo: (Long) -> Unit,
     onSeekBy: (Long) -> Unit,
     onSetSpeed: (Float) -> Unit,
-    onSetAspectMode: (AspectMode) -> Unit,
+    onSetAspectMode: (forExternal: Boolean, AspectMode) -> Unit,
+    onSetVideoScale: (forExternal: Boolean, Float) -> Unit = { _, _ -> },
     onSwitchEngine: (ActiveEngineType) -> Unit,
     onSelectAudio: (String) -> Unit,
     onSelectSubtitle: (String?) -> Unit,
     onPickExternalSubtitle: () -> Unit,
     onSetSubtitleDelay: (Long) -> Unit,
     onSetAudioDelay: (Long) -> Unit,
-    onUpdateSubtitleStyle: (SubtitleStyleConfig) -> Unit,
+    onUpdateSubtitleStyle: (forExternal: Boolean, SubtitleStyleConfig) -> Unit,
+    onResetDisplayProfile: (forExternal: Boolean) -> Unit = {},
+    onSyncDisplayProfileToOther: (fromExternal: Boolean) -> Unit = {},
     onUpdateColorConfig: (VideoColorConfig) -> Unit,
     onSelectEpisode: (MediaFileEntity) -> Unit,
     onSkipIntro: () -> Unit,
@@ -186,6 +190,12 @@ fun PlayerScreen(
     var isLocked by remember { mutableStateOf(false) }
     var showStatsHud by remember { mutableStateOf(false) }
     var menuPage by remember { mutableStateOf(PlayerMenuPage.NONE) }
+    var editingExternalProfile by remember { mutableStateOf(externalDisplayState.isPresentationActive) }
+    var subStyleReturnToSubTrack by remember { mutableStateOf(false) }
+
+    LaunchedEffect(externalDisplayState.isPresentationActive) {
+        editingExternalProfile = externalDisplayState.isPresentationActive
+    }
 
     LaunchedEffect(isLocked) {
         onScreenLockChanged(isLocked)
@@ -194,7 +204,8 @@ fun PlayerScreen(
     BackHandler(enabled = menuPage != PlayerMenuPage.NONE && !externalDisplayState.isPhoneScreenOff) {
         menuPage = when (menuPage) {
             PlayerMenuPage.MAIN -> PlayerMenuPage.NONE
-            PlayerMenuPage.SUBTITLE_STYLE -> PlayerMenuPage.SUBTITLE
+            PlayerMenuPage.SUBTITLE_STYLE -> if (subStyleReturnToSubTrack) PlayerMenuPage.SUBTITLE else PlayerMenuPage.DISPLAY_AND_SUBTITLE
+            PlayerMenuPage.ASPECT -> PlayerMenuPage.DISPLAY_AND_SUBTITLE
             else -> PlayerMenuPage.MAIN
         }
     }
@@ -239,7 +250,9 @@ fun PlayerScreen(
                 containerH = screenH,
                 videoW = playbackState.videoWidth,
                 videoH = playbackState.videoHeight,
-                aspectMode = playbackState.aspectMode
+                aspectMode = playbackState.aspectMode,
+                videoScale = playbackState.videoScale,
+                isMpvEngine = playbackState.engine == ActiveEngineType.MPV
             )
 
             Box(
@@ -308,22 +321,17 @@ fun PlayerScreen(
             playbackState.activeSubtitleText.isNotBlank() &&
             !isInPip
         ) {
-            val style = settings.subtitleStyle
+            val style = settings.effectiveSubtitleStyle(isExternalOutput = false)
             val posFrac = (style.bottomPaddingDp / 200f).coerceIn(0f, 1f)
-            val baseBias = 1.0f - posFrac * 2.0f
-            val effectiveBias = if (controlsVisible && menuPage != PlayerMenuPage.SUBTITLE_STYLE && baseBias > 0.72f) {
-                0.72f
-            } else {
-                baseBias
-            }
+            val verticalBias = 1.0f - posFrac * 2.0f
             LumoStyledSubtitlePill(
                 text = playbackState.activeSubtitleText,
                 style = style,
-                fontSize = style.fontSizeSp.sp,
+                fontSize = style.fontSizeSp.coerceIn(8f, 72f).sp,
                 horizontalPadding = 14.dp,
                 verticalPadding = 5.dp,
                 modifier = Modifier
-                    .align(BiasAlignment(0f, effectiveBias))
+                    .align(BiasAlignment(0f, verticalBias))
                     .padding(horizontal = 24.dp, vertical = 2.dp)
             )
         }
@@ -375,7 +383,7 @@ fun PlayerScreen(
                             }
                         )
                     }
-                    .pointerInput(isLocked, playbackState.durationMs) {
+                    .pointerInput(isLocked, playbackState.durationMs, externalDisplayState.isPresentationActive) {
                         var axis = GestureAxis.NONE
                         var startValue = 0f
                         var dragAccumX = 0f
@@ -414,7 +422,7 @@ fun PlayerScreen(
                                     axis = if (abs(dragAmount.x) > abs(dragAmount.y)) {
                                         GestureAxis.HORIZONTAL
                                     } else if (change.position.x < size.width / 2f) {
-                                        GestureAxis.BRIGHTNESS
+                                        if (externalDisplayState.isPresentationActive) GestureAxis.NONE else GestureAxis.BRIGHTNESS
                                     } else {
                                         GestureAxis.VOLUME
                                     }
@@ -456,8 +464,13 @@ fun PlayerScreen(
             }
         }
 
-        // 3b. Sleek DP External Monitor Touch Remote Interface (when external Presentation is active)
-        if (externalDisplayState.isPresentationActive && !isInPip && !isLocked && playbackState.errorMessage == null) {
+        // 3b. Sleek DP External Monitor Touch Remote Interface (auto-hides when any menu is open to prevent overlap)
+        if (externalDisplayState.isPresentationActive &&
+            menuPage == PlayerMenuPage.NONE &&
+            !isInPip &&
+            !isLocked &&
+            playbackState.errorMessage == null
+        ) {
             val activeDisp = externalDisplayState.activeDisplay
             val monitorTitle = if (activeDisp != null) {
                 "正在输出至 ${activeDisp.name} · ${activeDisp.specBadge}"
@@ -856,10 +869,11 @@ fun PlayerScreen(
                                     fontWeight = FontWeight.Medium
                                 )
 
-                                // Slim Scrubber Bar with White Circular Thumb (Exact Page 1)
+                                // Slim Scrubber Bar with White Circular Thumb + Dedicated White Buffer Bar for Network Sources
                                 LumoMinimalScrubber(
                                     progress = progress,
                                     buffered = buffered,
+                                    showBufferSubBar = sessionMeta.isNetworkSource,
                                     onScrubChange = { frac ->
                                         isScrubbing = true
                                         scrubPositionMs = (frac * totalMs).toLong()
@@ -925,23 +939,25 @@ fun PlayerScreen(
                                         )
                                     }
 
-                                    Box(
-                                        modifier = Modifier
-                                            .size(30.dp)
-                                            .clip(CircleShape)
-                                            .background(OverlayCircleBg)
-                                            .clickable {
-                                                menuPage = PlayerMenuPage.NONE
-                                                onSetPhoneScreenOff(true)
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Bedtime,
-                                            contentDescription = "息屏投屏",
-                                            tint = Color.White.copy(alpha = 0.92f),
-                                            modifier = Modifier.size(16.dp)
-                                        )
+                                    if (externalDisplayState.isPresentationActive) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(30.dp)
+                                                .clip(CircleShape)
+                                                .background(OverlayCircleBg)
+                                                .clickable {
+                                                    menuPage = PlayerMenuPage.NONE
+                                                    onSetPhoneScreenOff(true)
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Bedtime,
+                                                contentDescription = "息屏投屏",
+                                                tint = Color.White.copy(alpha = 0.92f),
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
                                     }
                                 }
 
@@ -971,19 +987,27 @@ fun PlayerScreen(
                 }
             }
 
-            // 6. Floating Top-Right 「播放选项」 Popup Card (Exact Lumo UI v2 Page 6!)
+            // 6. Floating Top-Right 「播放选项」 Popup Card (responsive height & width for slider menus)
+            val isWideSliderPage = menuPage in setOf(
+                PlayerMenuPage.DISPLAY_AND_SUBTITLE,
+                PlayerMenuPage.SUBTITLE_STYLE,
+                PlayerMenuPage.ASPECT,
+                PlayerMenuPage.VIDEO_OUTPUT
+            )
+            val popupWidth = if (isWideSliderPage) 312.dp else 276.dp
+            val popupMaxHeight = (screenH - 36.dp).coerceIn(240.dp, 420.dp)
             AnimatedVisibility(
                 visible = menuPage != PlayerMenuPage.NONE,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = 16.dp, end = 20.dp, bottom = 68.dp)
+                    .padding(top = 12.dp, end = 16.dp, bottom = 24.dp)
             ) {
                 Surface(
                     modifier = Modifier
-                        .width(276.dp)
-                        .heightIn(max = 310.dp),
+                        .width(popupWidth)
+                        .heightIn(max = popupMaxHeight),
                     shape = RoundedCornerShape(16.dp),
                     color = OverlayCardBg,
                     border = BorderStroke(1.dp, OverlayCardBorder)
@@ -993,10 +1017,17 @@ fun PlayerScreen(
                         playbackState = playbackState,
                         sessionMeta = sessionMeta,
                         settings = settings,
-                        subtitleStyle = settings.subtitleStyle,
+                        editingExternalProfile = editingExternalProfile,
+                        subStyleReturnToSubTrack = subStyleReturnToSubTrack,
                         externalDisplayState = externalDisplayState,
                         showStatsHud = showStatsHud,
-                        onNavigate = { menuPage = it },
+                        onSetEditingExternalProfile = { editingExternalProfile = it },
+                        onNavigate = { nextPage ->
+                            if (nextPage == PlayerMenuPage.SUBTITLE_STYLE) {
+                                subStyleReturnToSubTrack = (menuPage == PlayerMenuPage.SUBTITLE)
+                            }
+                            menuPage = nextPage
+                        },
                         onClose = { menuPage = PlayerMenuPage.NONE },
                         onSetSpeed = onSetSpeed,
                         onSelectAudio = onSelectAudio,
@@ -1004,8 +1035,11 @@ fun PlayerScreen(
                         onSelectSubtitle = onSelectSubtitle,
                         onPickExternalSubtitle = onPickExternalSubtitle,
                         onSetSubtitleDelay = onSetSubtitleDelay,
-                        onUpdateSubtitleStyle = onUpdateSubtitleStyle,
-                        onSetAspectMode = onSetAspectMode,
+                        onUpdateSubtitleStyle = { style -> onUpdateSubtitleStyle(editingExternalProfile, style) },
+                        onSetAspectMode = { mode -> onSetAspectMode(editingExternalProfile, mode) },
+                        onSetVideoScale = { scale -> onSetVideoScale(editingExternalProfile, scale) },
+                        onResetDisplayProfile = { onResetDisplayProfile(editingExternalProfile) },
+                        onSyncDisplayProfileToOther = { onSyncDisplayProfileToOther(editingExternalProfile) },
                         onUpdateColorConfig = onUpdateColorConfig,
                         onSelectEpisode = { ep ->
                             menuPage = PlayerMenuPage.NONE
@@ -1162,6 +1196,7 @@ private fun SeekStepCircularButton(
 private fun LumoMinimalScrubber(
     progress: Float,
     buffered: Float,
+    showBufferSubBar: Boolean = false,
     onScrubChange: (Float) -> Unit,
     onScrubFinished: (Float) -> Unit,
     modifier: Modifier = Modifier
@@ -1170,10 +1205,15 @@ private fun LumoMinimalScrubber(
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(progress) }
     val shownProgress = if (dragging) dragFraction else progress
+    val animatedBuffered by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = buffered.coerceIn(0f, 1f),
+        animationSpec = androidx.compose.animation.core.tween(durationMillis = 220),
+        label = "scrubberBufferFill"
+    )
 
     Box(
         modifier = modifier
-            .height(26.dp)
+            .height(if (showBufferSubBar) 32.dp else 26.dp)
             .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
             .pointerInput(Unit) {
                 detectTapGestures { offset ->
@@ -1207,9 +1247,10 @@ private fun LumoMinimalScrubber(
             },
         contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.fillMaxWidth().height(16.dp)) {
+        Canvas(modifier = Modifier.fillMaxWidth().height(if (showBufferSubBar) 24.dp else 16.dp)) {
             val trackH = 3.dp.toPx()
-            val y = (size.height - trackH) / 2f
+            val mainCenterY = if (showBufferSubBar) 8.5.dp.toPx() else size.height / 2f
+            val y = mainCenterY - trackH / 2f
             val r = CornerRadius(trackH / 2f, trackH / 2f)
 
             drawRoundRect(
@@ -1218,11 +1259,11 @@ private fun LumoMinimalScrubber(
                 size = Size(size.width, trackH),
                 cornerRadius = r
             )
-            if (buffered > shownProgress) {
+            if (!showBufferSubBar && animatedBuffered > shownProgress) {
                 drawRoundRect(
                     color = Color.White.copy(alpha = 0.44f),
                     topLeft = Offset(0f, y),
-                    size = Size(size.width * buffered.coerceIn(0f, 1f), trackH),
+                    size = Size(size.width * animatedBuffered, trackH),
                     cornerRadius = r
                 )
             }
@@ -1239,9 +1280,31 @@ private fun LumoMinimalScrubber(
                 radius = thumbR,
                 center = Offset(
                     activeW.coerceIn(thumbR, (size.width - thumbR).coerceAtLeast(thumbR)),
-                    size.height / 2f
+                    mainCenterY
                 )
             )
+
+            // Dedicated thin white cache/buffer progress bar directly beneath the seekbar for network sources
+            if (showBufferSubBar) {
+                val bufH = 2.dp.toPx()
+                val bufY = size.height - bufH - 1.dp.toPx()
+                val bufR = CornerRadius(bufH / 2f, bufH / 2f)
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.18f),
+                    topLeft = Offset(0f, bufY),
+                    size = Size(size.width, bufH),
+                    cornerRadius = bufR
+                )
+                val bufW = (size.width * animatedBuffered).coerceAtLeast(0f)
+                if (bufW > 0.5f) {
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = 0.92f),
+                        topLeft = Offset(0f, bufY),
+                        size = Size(bufW, bufH),
+                        cornerRadius = bufR
+                    )
+                }
+            }
         }
     }
 }
@@ -1252,9 +1315,11 @@ private fun PlayerFloatingOptionsCard(
     playbackState: PlaybackState,
     sessionMeta: PlayerSessionMeta,
     settings: AppSettings,
-    subtitleStyle: SubtitleStyleConfig,
+    editingExternalProfile: Boolean,
+    subStyleReturnToSubTrack: Boolean,
     externalDisplayState: ExternalDisplayState,
     showStatsHud: Boolean,
+    onSetEditingExternalProfile: (Boolean) -> Unit,
     onNavigate: (PlayerMenuPage) -> Unit,
     onClose: () -> Unit,
     onSetSpeed: (Float) -> Unit,
@@ -1265,6 +1330,9 @@ private fun PlayerFloatingOptionsCard(
     onSetSubtitleDelay: (Long) -> Unit,
     onUpdateSubtitleStyle: (SubtitleStyleConfig) -> Unit,
     onSetAspectMode: (AspectMode) -> Unit,
+    onSetVideoScale: (Float) -> Unit,
+    onResetDisplayProfile: () -> Unit,
+    onSyncDisplayProfileToOther: () -> Unit,
     onUpdateColorConfig: (VideoColorConfig) -> Unit,
     onSelectEpisode: (MediaFileEntity) -> Unit,
     onSkipIntro: () -> Unit,
@@ -1280,6 +1348,11 @@ private fun PlayerFloatingOptionsCard(
     onTogglePreventHdrBrightness: () -> Unit,
     onToggleAutoExternalOutput: () -> Unit
 ) {
+    val activeIsExternal = externalDisplayState.isPresentationActive
+    val editedAspectMode = settings.effectiveAspectMode(editingExternalProfile)
+    val editedVideoScale = settings.effectiveVideoScale(editingExternalProfile)
+    val editedSubtitleStyle = settings.effectiveSubtitleStyle(editingExternalProfile)
+
     Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
         // Popup Card Header
         Row(
@@ -1292,7 +1365,13 @@ private fun PlayerFloatingOptionsCard(
                         .size(28.dp)
                         .clip(CircleShape)
                         .clickable {
-                            onNavigate(if (page == PlayerMenuPage.SUBTITLE_STYLE) PlayerMenuPage.SUBTITLE else PlayerMenuPage.MAIN)
+                            val backTarget = when (page) {
+                                PlayerMenuPage.SUBTITLE_STYLE ->
+                                    if (subStyleReturnToSubTrack) PlayerMenuPage.SUBTITLE else PlayerMenuPage.DISPLAY_AND_SUBTITLE
+                                PlayerMenuPage.ASPECT -> PlayerMenuPage.DISPLAY_AND_SUBTITLE
+                                else -> PlayerMenuPage.MAIN
+                            }
+                            onNavigate(backTarget)
                         },
                     contentAlignment = Alignment.Center
                 ) {
@@ -1341,6 +1420,9 @@ private fun PlayerFloatingOptionsCard(
                 } else if (sessionMeta.episodes.size > 1) {
                     "第 ${sessionMeta.currentEpisodeIndex + 1} / ${sessionMeta.episodes.size} 集"
                 } else ""
+                val activeScalePct = (settings.effectiveVideoScale(activeIsExternal) * 100f).roundToInt()
+                val activeModeTag = if (activeIsExternal) "外接" else "普通"
+                val displaySummary = "$activeModeTag · ${playbackState.aspectMode.label} $activeScalePct%"
 
                 LazyColumn(modifier = Modifier.fillMaxWidth()) {
                     item {
@@ -1351,13 +1433,59 @@ private fun PlayerFloatingOptionsCard(
                         OptionMenuRow("播放速度", formatSpeedChip(playbackState.speed)) { onNavigate(PlayerMenuPage.SPEED) }
                         OptionMenuRow("字幕", activeSub) { onNavigate(PlayerMenuPage.SUBTITLE) }
                         OptionMenuRow("音轨", activeAudio) { onNavigate(PlayerMenuPage.AUDIO) }
-                        OptionMenuRow("画面比例", playbackState.aspectMode.label) { onNavigate(PlayerMenuPage.ASPECT) }
+                        OptionMenuRow("画面与字幕设置", displaySummary) {
+                            onSetEditingExternalProfile(activeIsExternal)
+                            onNavigate(PlayerMenuPage.DISPLAY_AND_SUBTITLE)
+                        }
                         if (sessionMeta.episodes.size > 1) {
                             OptionMenuRow("选集", epLabel) { onNavigate(PlayerMenuPage.EPISODES) }
                         }
                         OptionMenuRow("跳过片头", "", onClick = onSkipIntro)
                         OptionMenuRow("内核与更多", playbackState.engine.badge, showDivider = false) {
                             onNavigate(PlayerMenuPage.ENGINE_TOOLS)
+                        }
+                    }
+                }
+            }
+
+            PlayerMenuPage.DISPLAY_AND_SUBTITLE -> {
+                val otherModeLabel = if (editingExternalProfile) "普通/镜像" else "外接输出"
+                val scalePct = (editedVideoScale * 100f).roundToInt()
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        DisplayProfileModeBar(
+                            editingExternalProfile = editingExternalProfile,
+                            activeIsExternal = activeIsExternal,
+                            onSelectExternal = onSetEditingExternalProfile
+                        )
+                    }
+                    item {
+                        OptionMenuRow(
+                            title = "画面比例与大小",
+                            value = "${editedAspectMode.label} · $scalePct%"
+                        ) { onNavigate(PlayerMenuPage.ASPECT) }
+                        OptionMenuRow(
+                            title = "字幕样式与位置",
+                            value = "${editedSubtitleStyle.fontSizeSp.roundToInt()}sp · ${formatSubtitlePosLabel(editedSubtitleStyle.bottomPaddingDp)}",
+                            showDivider = false
+                        ) { onNavigate(PlayerMenuPage.SUBTITLE_STYLE) }
+                    }
+                    item {
+                        Spacer(Modifier.height(2.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            SmallOverlayAction(
+                                label = "同步到$otherModeLabel",
+                                modifier = Modifier.weight(1f),
+                                onClick = onSyncDisplayProfileToOther
+                            )
+                            SmallOverlayAction(
+                                label = "恢复本模式默认",
+                                modifier = Modifier.weight(1f),
+                                onClick = onResetDisplayProfile
+                            )
                         }
                     }
                 }
@@ -1402,6 +1530,7 @@ private fun PlayerFloatingOptionsCard(
             }
 
             PlayerMenuPage.SUBTITLE -> {
+                val activeSubStyle = settings.effectiveSubtitleStyle(activeIsExternal)
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     item {
                         val badgeText = when {
@@ -1463,28 +1592,77 @@ private fun PlayerFloatingOptionsCard(
                     item {
                         Spacer(Modifier.height(4.dp))
                         OptionMenuRow(
-                            title = "样式与位置",
-                            value = "${subtitleStyle.fontSizeSp.roundToInt()}sp · ${formatSubtitlePosLabel(subtitleStyle.bottomPaddingDp)}",
+                            title = "样式与位置 (${if (activeIsExternal) "外接输出" else "普通/镜像"})",
+                            value = "${activeSubStyle.fontSizeSp.roundToInt()}sp · ${formatSubtitlePosLabel(activeSubStyle.bottomPaddingDp)}",
                             showDivider = false
-                        ) { onNavigate(PlayerMenuPage.SUBTITLE_STYLE) }
+                        ) {
+                            onSetEditingExternalProfile(activeIsExternal)
+                            onNavigate(PlayerMenuPage.SUBTITLE_STYLE)
+                        }
                     }
                 }
             }
 
             PlayerMenuPage.SUBTITLE_STYLE -> {
-                val activeVisual = SubtitleVisualStyle.fromString(subtitleStyle.visualStyle)
-                val decoded = remember(subtitleStyle.textColorArgb) { subtitleArgbToHsv3(subtitleStyle.textColorArgb) }
+                val activeVisual = SubtitleVisualStyle.fromString(editedSubtitleStyle.visualStyle)
+                val decoded = remember(editedSubtitleStyle.textColorArgb) {
+                    subtitleArgbToHsv3(editedSubtitleStyle.textColorArgb)
+                }
                 var heldHue by remember { mutableFloatStateOf(decoded.hue) }
                 var heldVal by remember { mutableFloatStateOf(decoded.value) }
-                LaunchedEffect(subtitleStyle.textColorArgb) {
+                LaunchedEffect(editedSubtitleStyle.textColorArgb) {
                     if (decoded.saturation > 0.02f) heldHue = decoded.hue
                     heldVal = decoded.value
                 }
                 val grayBase = Color(subtitleHsvToArgb(heldHue, 0f, heldVal))
                 val pureHueColor = Color(subtitleHsvToArgb(heldHue, 1f, heldVal.coerceAtLeast(0.18f)))
-                val currentTextColor = Color(subtitleStyle.textColorArgb)
+                val currentTextColor = Color(editedSubtitleStyle.textColorArgb)
 
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        DisplayProfileModeBar(
+                            editingExternalProfile = editingExternalProfile,
+                            activeIsExternal = activeIsExternal,
+                            onSelectExternal = onSetEditingExternalProfile
+                        )
+                    }
+                    if (playbackState.engine == ActiveEngineType.MEDIA3 && playbackState.isAssSubtitleActive) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(9.dp),
+                                color = LumoLavenderAccent.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, LumoLavenderAccent.copy(alpha = 0.42f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "当前为 ASS 特效字幕，由脚本排版；切换 MPV 可自由缩放与移动",
+                                        color = Color.White.copy(alpha = 0.92f),
+                                        fontSize = 10.5.sp,
+                                        lineHeight = 14.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Surface(
+                                        onClick = { onSwitchEngine(ActiveEngineType.MPV) },
+                                        shape = RoundedCornerShape(7.dp),
+                                        color = OverlaySelectedBg
+                                    ) {
+                                        Text(
+                                            text = "切至 MPV",
+                                            color = OverlaySelectedText,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                     item {
                         Text("字幕样式", color = Color.White, fontSize = 12.sp)
                         Spacer(Modifier.height(5.dp))
@@ -1497,23 +1675,23 @@ private fun PlayerFloatingOptionsCard(
                                             onClick = {
                                                 val nextColor = when (preset) {
                                                     SubtitleVisualStyle.PURE_BLACK, SubtitleVisualStyle.WHITE_BOX, SubtitleVisualStyle.WHITE_STROKE -> 0xFF101014L
-                                                    else -> if ((subtitleStyle.textColorArgb and 0xFFFFFFL) <= 0x222222L) 0xFFFFFFFFL else subtitleStyle.textColorArgb
+                                                    else -> if ((editedSubtitleStyle.textColorArgb and 0xFFFFFFL) <= 0x222222L) 0xFFFFFFFFL else editedSubtitleStyle.textColorArgb
                                                 }
                                                 val nextAlpha = when (preset) {
                                                     SubtitleVisualStyle.BLACK_STROKE, SubtitleVisualStyle.WHITE_STROKE, SubtitleVisualStyle.PURE_BLACK -> 0f
                                                     SubtitleVisualStyle.WHITE_BOX -> 0.92f
                                                     SubtitleVisualStyle.BORDER_BOX -> 0.60f
-                                                    SubtitleVisualStyle.CLASSIC -> if (subtitleStyle.backgroundBoxAlpha < 0.05f) 0.45f else subtitleStyle.backgroundBoxAlpha
+                                                    SubtitleVisualStyle.CLASSIC -> if (editedSubtitleStyle.backgroundBoxAlpha < 0.05f) 0.45f else editedSubtitleStyle.backgroundBoxAlpha
                                                 }
                                                 onUpdateSubtitleStyle(
-                                                    subtitleStyle.copy(
+                                                    editedSubtitleStyle.copy(
                                                         visualStyle = preset.name,
                                                         textColorArgb = nextColor,
                                                         backgroundBoxAlpha = nextAlpha
                                                     )
                                                 )
                                             },
-                                            modifier = Modifier.weight(1f).height(32.dp),
+                                            modifier = Modifier.weight(1f).height(30.dp),
                                             shape = RoundedCornerShape(8.dp),
                                             color = if (sel) OverlaySelectedBg else OverlayTileBg,
                                             border = if (sel) null else BorderStroke(1.dp, OverlayCardBorder)
@@ -1533,50 +1711,101 @@ private fun PlayerFloatingOptionsCard(
                         }
                     }
                     item {
-                        Row(modifier = Modifier.fillMaxWidth()) {
+                        val sizeSp = editedSubtitleStyle.fontSizeSp.coerceIn(8f, 72f)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
                             Text("字号", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                            Text("${subtitleStyle.fontSizeSp.roundToInt()} sp", color = LumoLavenderAccent, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                            Text(
+                                "${sizeSp.roundToInt()} sp",
+                                color = LumoLavenderAccent,
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            OverlayMiniStepButton("−") {
+                                onUpdateSubtitleStyle(editedSubtitleStyle.copy(fontSizeSp = (sizeSp - 1f).coerceIn(8f, 72f)))
+                            }
+                            OverlayMiniStepButton("+") {
+                                onUpdateSubtitleStyle(editedSubtitleStyle.copy(fontSizeSp = (sizeSp + 1f).coerceIn(8f, 72f)))
+                            }
                         }
                         LumoContinuousSlider(
-                            value = subtitleStyle.fontSizeSp.coerceIn(12f, 36f),
-                            valueRange = 12f..36f,
+                            value = sizeSp,
+                            valueRange = 8f..72f,
                             activeColor = LumoLavenderAccent,
                             inactiveColor = OverlayTileBg,
                             thumbBorderColor = OverlayCardBg,
-                            onValueChange = { onUpdateSubtitleStyle(subtitleStyle.copy(fontSizeSp = it)) }
+                            onValueChange = { onUpdateSubtitleStyle(editedSubtitleStyle.copy(fontSizeSp = it)) }
                         )
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf(14f, 20f, 28f, 40f, 56f).forEach { presetSp ->
+                                val isSel = abs(sizeSp - presetSp) < 1.1f
+                                OverlayPresetPill(
+                                    label = "${presetSp.roundToInt()}",
+                                    selected = isSel,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    onUpdateSubtitleStyle(editedSubtitleStyle.copy(fontSizeSp = presetSp))
+                                }
+                            }
+                        }
                     }
                     item {
-                        Row(modifier = Modifier.fillMaxWidth()) {
-                            Text("字幕位置（可移出画面）", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                            Text(formatSubtitlePosLabel(subtitleStyle.bottomPaddingDp), color = LumoLavenderAccent, fontSize = 11.5.sp)
+                        val padDp = editedSubtitleStyle.bottomPaddingDp.coerceIn(0f, 200f)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text("垂直位置 (底→顶)", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            Text(formatSubtitlePosLabel(padDp), color = LumoLavenderAccent, fontSize = 11.5.sp)
+                            OverlayMiniStepButton("−") {
+                                onUpdateSubtitleStyle(editedSubtitleStyle.copy(bottomPaddingDp = (padDp - 4f).coerceIn(0f, 200f)))
+                            }
+                            OverlayMiniStepButton("+") {
+                                onUpdateSubtitleStyle(editedSubtitleStyle.copy(bottomPaddingDp = (padDp + 4f).coerceIn(0f, 200f)))
+                            }
                         }
                         LumoContinuousSlider(
-                            value = subtitleStyle.bottomPaddingDp.coerceIn(0f, 200f),
+                            value = padDp,
                             valueRange = 0f..200f,
                             activeColor = LumoLavenderAccent,
                             inactiveColor = OverlayTileBg,
                             thumbBorderColor = OverlayCardBg,
-                            onValueChange = { onUpdateSubtitleStyle(subtitleStyle.copy(bottomPaddingDp = it)) }
+                            onValueChange = { onUpdateSubtitleStyle(editedSubtitleStyle.copy(bottomPaddingDp = it)) }
                         )
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf("底边" to 0f, "偏下" to 24f, "居中" to 100f, "顶边" to 192f).forEach { (label, targetDp) ->
+                                val isSel = abs(padDp - targetDp) < 6f
+                                OverlayPresetPill(
+                                    label = label,
+                                    selected = isSel,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    onUpdateSubtitleStyle(editedSubtitleStyle.copy(bottomPaddingDp = targetDp))
+                                }
+                            }
+                        }
                     }
                     item {
                         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("调色盘", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
                             Box(Modifier.size(13.dp).clip(CircleShape).background(currentTextColor).border(1.dp, OverlayCardBorder, CircleShape))
-                            Text(formatArgbHex(subtitleStyle.textColorArgb), color = OverlayMutedText, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                            Text(formatArgbHex(editedSubtitleStyle.textColorArgb), color = OverlayMutedText, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                         }
                         Spacer(Modifier.height(5.dp))
                         LumoColorPalette2D(
                             hue = heldHue,
                             saturation = decoded.saturation,
                             value = heldVal,
-                            height = 72.dp,
+                            height = 68.dp,
                             onPickHueValue = { h, v ->
                                 heldHue = h
                                 heldVal = v
                                 val s = if (decoded.saturation < 0.12f && v > 0.15f) 0.78f else decoded.saturation
-                                onUpdateSubtitleStyle(subtitleStyle.copy(textColorArgb = subtitleHsvToArgb(h, s, v)))
+                                onUpdateSubtitleStyle(editedSubtitleStyle.copy(textColorArgb = subtitleHsvToArgb(h, s, v)))
                             }
                         )
                         Spacer(Modifier.height(4.dp))
@@ -1589,25 +1818,25 @@ private fun PlayerFloatingOptionsCard(
                                 thumbColor = currentTextColor,
                                 thumbBorderColor = OverlayCardBg,
                                 onValueChange = { s ->
-                                    onUpdateSubtitleStyle(subtitleStyle.copy(textColorArgb = subtitleHsvToArgb(heldHue, s, heldVal)))
+                                    onUpdateSubtitleStyle(editedSubtitleStyle.copy(textColorArgb = subtitleHsvToArgb(heldHue, s, heldVal)))
                                 },
                                 modifier = Modifier.weight(1f)
                             )
                         }
                     }
                     item {
-                        val alphaPct = (subtitleStyle.backgroundBoxAlpha.coerceIn(0f, 1f) * 100f).roundToInt()
+                        val alphaPct = (editedSubtitleStyle.backgroundBoxAlpha.coerceIn(0f, 1f) * 100f).roundToInt()
                         Row(modifier = Modifier.fillMaxWidth()) {
                             Text("背景透明度", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
                             Text("$alphaPct%", color = LumoLavenderAccent, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
                         }
                         LumoContinuousSlider(
-                            value = subtitleStyle.backgroundBoxAlpha.coerceIn(0f, 1f),
+                            value = editedSubtitleStyle.backgroundBoxAlpha.coerceIn(0f, 1f),
                             valueRange = 0f..1f,
                             activeColor = LumoLavenderAccent,
                             inactiveColor = OverlayTileBg,
                             thumbBorderColor = OverlayCardBg,
-                            onValueChange = { onUpdateSubtitleStyle(subtitleStyle.copy(backgroundBoxAlpha = it)) }
+                            onValueChange = { onUpdateSubtitleStyle(editedSubtitleStyle.copy(backgroundBoxAlpha = it)) }
                         )
                     }
                 }
@@ -1642,29 +1871,87 @@ private fun PlayerFloatingOptionsCard(
 
             PlayerMenuPage.ASPECT -> {
                 val modes = AspectMode.entries
-                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    modes.chunked(2).forEach { pair ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
-                            pair.forEach { mode ->
-                                val selected = playbackState.aspectMode == mode
-                                Surface(
-                                    onClick = { onSetAspectMode(mode) },
-                                    modifier = Modifier.weight(1f).height(34.dp),
-                                    shape = RoundedCornerShape(9.dp),
-                                    color = if (selected) OverlaySelectedBg else OverlayTileBg,
-                                    border = if (selected) null else BorderStroke(1.dp, OverlayCardBorder)
+                val scalePct = (editedVideoScale * 100f).roundToInt()
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        DisplayProfileModeBar(
+                            editingExternalProfile = editingExternalProfile,
+                            activeIsExternal = activeIsExternal,
+                            onSelectExternal = onSetEditingExternalProfile
+                        )
+                    }
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text("画面大小", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            Text(
+                                "$scalePct%",
+                                color = LumoLavenderAccent,
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            OverlayMiniStepButton("−") {
+                                onSetVideoScale((editedVideoScale - 0.05f).coerceIn(0.50f, 1.50f))
+                            }
+                            OverlayMiniStepButton("+") {
+                                onSetVideoScale((editedVideoScale + 0.05f).coerceIn(0.50f, 1.50f))
+                            }
+                        }
+                        LumoContinuousSlider(
+                            value = editedVideoScale.coerceIn(0.50f, 1.50f),
+                            valueRange = 0.50f..1.50f,
+                            activeColor = LumoLavenderAccent,
+                            inactiveColor = OverlayTileBg,
+                            thumbBorderColor = OverlayCardBg,
+                            onValueChange = { raw ->
+                                val snapped = if (abs(raw - 1.0f) < 0.018f) 1.0f else raw
+                                onSetVideoScale(snapped)
+                            }
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf(0.75f, 0.90f, 1.00f, 1.10f, 1.25f).forEach { presetScale ->
+                                val isSel = abs(editedVideoScale - presetScale) < 0.015f
+                                OverlayPresetPill(
+                                    label = "${(presetScale * 100f).roundToInt()}%",
+                                    selected = isSel,
+                                    modifier = Modifier.weight(1f)
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = mode.label,
-                                            color = if (selected) OverlaySelectedText else Color.White,
-                                            fontSize = 12.5.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                        )
-                                    }
+                                    onSetVideoScale(presetScale)
                                 }
                             }
-                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                    item {
+                        Text("画面比例", color = Color.White, fontSize = 12.sp)
+                        Spacer(Modifier.height(5.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            modes.chunked(2).forEach { pair ->
+                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
+                                    pair.forEach { mode ->
+                                        val selected = editedAspectMode == mode
+                                        Surface(
+                                            onClick = { onSetAspectMode(mode) },
+                                            modifier = Modifier.weight(1f).height(33.dp),
+                                            shape = RoundedCornerShape(9.dp),
+                                            color = if (selected) OverlaySelectedBg else OverlayTileBg,
+                                            border = if (selected) null else BorderStroke(1.dp, OverlayCardBorder)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text(
+                                                    text = mode.label,
+                                                    color = if (selected) OverlaySelectedText else Color.White,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                                }
+                            }
                         }
                     }
                 }
@@ -1687,6 +1974,8 @@ private fun PlayerFloatingOptionsCard(
             }
 
             PlayerMenuPage.VIDEO_OUTPUT -> {
+                val extScalePct = (settings.effectiveVideoScale(true) * 100f).roundToInt()
+                val extAspect = settings.effectiveAspectMode(true)
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     if (externalDisplayState.connectedDisplays.isEmpty()) {
                         item {
@@ -1735,7 +2024,11 @@ private fun PlayerFloatingOptionsCard(
                                     )
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = "立即息屏投屏 (OLED 纯黑防误触)",
+                                        text = if (externalDisplayState.isPresentationActive) {
+                                            "立即息屏投屏 (OLED 纯黑防误触)"
+                                        } else {
+                                            "切至独立直出并息屏"
+                                        },
                                         color = OverlaySelectedText,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold
@@ -1747,6 +2040,13 @@ private fun PlayerFloatingOptionsCard(
 
                     item {
                         Spacer(Modifier.height(2.dp))
+                        OptionMenuRow(
+                            title = "外接画面与字幕独立配置",
+                            value = "${extAspect.label} · $extScalePct%"
+                        ) {
+                            onSetEditingExternalProfile(true)
+                            onNavigate(PlayerMenuPage.DISPLAY_AND_SUBTITLE)
+                        }
                         OptionMenuRow(
                             title = "翻转手机手持方向 (180°)",
                             value = if (externalDisplayState.phoneLandscapeReversed) "反向横屏" else "标准横屏",
@@ -1955,6 +2255,113 @@ private fun OptionSelectableTile(
 }
 
 @Composable
+private fun DisplayProfileModeBar(
+    editingExternalProfile: Boolean,
+    activeIsExternal: Boolean,
+    onSelectExternal: (Boolean) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(9.dp))
+                .background(OverlayTileBg)
+                .border(1.dp, OverlayCardBorder, RoundedCornerShape(9.dp))
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            listOf(false to "普通 / 镜像", true to "外接输出").forEach { (isExt, label) ->
+                val selected = editingExternalProfile == isExt
+                val isLive = activeIsExternal == isExt
+                Surface(
+                    onClick = { onSelectExternal(isExt) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(28.dp),
+                    shape = RoundedCornerShape(7.dp),
+                    color = if (selected) OverlaySelectedBg else Color.Transparent
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isLive) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selected) Color(0xFF10B981) else LumoLavenderAccent)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = label,
+                            color = if (selected) OverlaySelectedText else Color.White.copy(alpha = 0.85f),
+                            fontSize = 11.5.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                        )
+                    }
+                }
+            }
+        }
+        val hintText = if (editingExternalProfile == activeIsExternal) {
+            if (activeIsExternal) "当前外接独立输出中，调整即时生效并独立保存"
+            else "当前普通/镜像模式中，调整即时生效并独立保存"
+        } else {
+            if (editingExternalProfile) "正在预设外接输出参数（接入独立直出时自动生效）"
+            else "正在预设普通/镜像参数（切回手机/镜像时自动生效）"
+        }
+        Text(
+            text = hintText,
+            color = OverlayMutedText,
+            fontSize = 10.sp,
+            lineHeight = 13.sp
+        )
+    }
+}
+
+@Composable
+private fun OverlayMiniStepButton(label: String, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.size(width = 26.dp, height = 22.dp),
+        shape = RoundedCornerShape(6.dp),
+        color = OverlayTileBg,
+        border = BorderStroke(1.dp, OverlayCardBorder)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun OverlayPresetPill(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier.height(25.dp),
+        shape = RoundedCornerShape(7.dp),
+        color = if (selected) OverlaySelectedBg else OverlayTileBg,
+        border = if (selected) null else BorderStroke(1.dp, OverlayCardBorder)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                color = if (selected) OverlaySelectedText else Color.White.copy(alpha = 0.90f),
+                fontSize = 10.5.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+            )
+        }
+    }
+}
+
+@Composable
 private fun SmallOverlayAction(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
@@ -1998,10 +2405,23 @@ private fun computeVideoSurfaceModifier(
     containerH: Dp,
     videoW: Int,
     videoH: Int,
-    aspectMode: AspectMode
+    aspectMode: AspectMode,
+    videoScale: Float = 1.0f,
+    isMpvEngine: Boolean = false
 ): Modifier {
-    if (aspectMode == AspectMode.FILL) {
+    // libmpv 在全屏 Surface 上直接完成比例、缩放与黑边区字幕渲染，避免双重缩放与裁切字幕。
+    if (isMpvEngine) {
         return Modifier.fillMaxSize()
+    }
+    val scale = videoScale.coerceIn(0.50f, 1.50f)
+    val cw = containerW.value.coerceAtLeast(1f)
+    val ch = containerH.value.coerceAtLeast(1f)
+    if (aspectMode == AspectMode.FILL) {
+        return if (abs(scale - 1.0f) < 0.005f) {
+            Modifier.fillMaxSize()
+        } else {
+            Modifier.size(width = (cw * scale).dp, height = (ch * scale).dp)
+        }
     }
     val targetRatio = when (aspectMode) {
         AspectMode.RATIO_16_9 -> 16f / 9f
@@ -2012,8 +2432,6 @@ private fun computeVideoSurfaceModifier(
         }
         AspectMode.FILL -> 16f / 9f
     }
-    val cw = containerW.value.coerceAtLeast(1f)
-    val ch = containerH.value.coerceAtLeast(1f)
     val containerRatio = cw / ch
 
     val (w, h) = when (aspectMode) {
@@ -2028,7 +2446,7 @@ private fun computeVideoSurfaceModifier(
             if (targetRatio > containerRatio) cw to (cw / targetRatio) else (ch * targetRatio) to ch
         }
     }
-    return Modifier.size(width = w.dp, height = h.dp)
+    return Modifier.size(width = (w * scale).dp, height = (h * scale).dp)
 }
 
 fun formatDuration(ms: Long): String {

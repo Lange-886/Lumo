@@ -25,13 +25,13 @@
 
 ---
 
-## 介面預覽（v2.5.3 實機截圖）
+## 介面預覽（v2.5.16 實機截圖）
 
-| 深色主題 · 四分類海報牆 | 淺色主題 · 四分類海報牆 | 沉浸式詳情頁 · 多畫質版本 | 影片來源 · 雲端／USB／NAS |
+| 深色主題 · 全幅流光輪播 | 淺色主題 · 動態氛圍光暈 | 沉浸式詳情頁 · 多畫質版本 | 影片來源 · 雲端／USB／NAS |
 | :---: | :---: | :---: | :---: |
 | <img src="../../docs/screenshots/phone-home-dark.png" width="200" alt="Lumo 深色首頁" /> | <img src="../../docs/screenshots/phone-home-light.png" width="200" alt="Lumo 淺色首頁" /> | <img src="../../docs/screenshots/phone-detail-dark.png" width="200" alt="Lumo 詳情頁" /> | <img src="../../docs/screenshots/phone-sources-light.png" width="200" alt="Lumo 來源管理" /> |
 
-| 平板橫向 · 深色雙欄片庫 | 平板橫向 · 淺色設定與即時預覽 |
+| 平板橫向 · 精簡側邊欄與橫向海報書架 | 平板橫向 · 淺色設定與即時預覽 |
 | :---: | :---: |
 | <img src="../../docs/screenshots/tablet-home-dark.png" width="420" alt="Lumo 平板片庫" /> | <img src="../../docs/screenshots/tablet-settings-light.png" width="420" alt="Lumo 平板設定" /> |
 
@@ -43,10 +43,10 @@
 
 ## 核心特色
 
-- **Media3 + libmpv 雙核心即時切換**：結合 Android 原生硬體解碼、HDR / 杜比視界透傳、PiP 畫中畫、`libass` ASS/SSA 特效字幕、Jellyfin FFmpeg 音訊軟解（AC3 / EAC3 / DTS / TrueHD / FLAC）以及 `libmpv` GPU 即時調色與 HDR 色調映射。
-- **外接螢幕／AR 眼鏡純淨輸出（USB-C DP / HDMI）**：以原生解析度將畫面與字幕獨立輸出至外接螢幕，手機可切換為 OLED 全黑省電觸控遙控器。
-- **「電影 · 劇集 · 動漫 · 其他」四分類智慧片庫**：支援同部電影多畫質版本自動合併、即時封裝／編碼／音軌／字幕參數偵測，以及本地 `.nfo` 優先與個人 TMDB API Key（BYOK）中文化刮削。
-- **開放協議與零伺服器備份**：支援本機 SAF／USB OTG、SMB 2/3、WebDAV、Emby / Jellyfin、`.strm`、本機 JSON 完整備份還原與個人 WebDAV 跨裝置雙向進度同步。
+- **Media3 + libmpv 雙核心即時切換**：結合 Android 原生硬體解碼、HDR / 杜比視界透傳、PiP 畫中畫、`libass` ASS/SSA 特效字幕、Jellyfin FFmpeg 音訊軟解（AC3 / EAC3 / DTS / TrueHD / FLAC）、網路源獨立白色緩衝進度條以及 `libmpv` GPU 即時調色與 HDR 色調映射。
+- **外接螢幕／AR 眼鏡雙設定檔純淨輸出（USB-C DP / HDMI）**：原生解析度獨立輸出與 OLED 全黑遙控器，並為「普通／鏡像」與「外接輸出」獨立保存 **50%–150% 畫面無段縮放**、7 種比例、**8–72 sp 字幕字級** 與 **0%–100% 黑邊垂移位置**。
+- **沉浸式流光首頁 & 10 倍並發永久海報庫**：動態主色調全幅輪播、彈簧拖拽自訂橫向書架、10 路並發刮削、**永久海報庫**（移出隨身碟或刪檔仍保留海報秒級複用）、自訂 TMDB 反代與 16:9 單集劇照，以及**不改原始檔案的片名修改與精準選季／集手動配對**。
+- **開放協議、高速雲端硬碟與零伺服器備份**：支援本機 SAF／USB OTG、SMB 2/3、WebDAV、Emby / Jellyfin、`.strm`、夸克／百度／阿里／115 等多目錄免重登掛載（含本機分片預讀加速代理）、本機 JSON 備份還原與 WebDAV 雙向進度同步。
 - **內建安全自動更新 & Obtainium 支援**：下載後自動執行 **SHA-256 與官方簽章憑證雙重驗證**，覆蓋升級完整保留片庫與觀看進度。
 
 ---
